@@ -577,7 +577,8 @@ def analyse_pair(board: Board, positive: str, negative: str,
 
 def find_differential_pairs(board: Board,
                             max_gap_mm: float = DEFAULT_MAX_GAP_MM,
-                            schematic=None,
+                            schematic=None, declared=(),
+                            not_pairs: list | None = None,
                             **kwargs) -> list[DifferentialPair]:
     """Analyse every routed pair the design says exists.
 
@@ -598,25 +599,47 @@ def find_differential_pairs(board: Board,
     Pin-name evidence wins where both fire; net-name proposals come in at
     their existing 0.6, which the `confidence < 0.9` demotion downstream
     already handles.
+
+    **A net name alone is not enough either**: both nets must also land on one
+    part. `/MOTOR_P` and `/MOTOR_N` that never meet at a device are two
+    supplies somebody named alike.
+
+    ``declared`` is the user's own list of pairs, which needs no evidence.
+    ``not_pairs`` collects what the pin endings suggested and nothing backed,
+    as `intent.PairCandidate`s.
     """
     routed = {n.name for n in board.nets.values() if board.tracks_on_net(n.code)}
 
     proposals: list[tuple[str, str, list[str], float | None]] = []
     seen: set[frozenset[str]] = set()
 
+    for positive, negative in declared:
+        seen.add(frozenset({positive, negative}))
+        proposals.append((positive, negative, ["you declared it a pair"], 1.0))
+
     if schematic is not None:
         from pcbreview.intent import infer
-        for pair in infer(schematic, board).pairs:
+        inferred = infer(schematic, board)
+        for pair in inferred.pairs:
             key = frozenset({pair.positive, pair.negative})
             if key in seen:
                 continue
             seen.add(key)
             proposals.append((pair.positive, pair.negative,
                               pair.evidence, pair.confidence))
+        if not_pairs is not None:
+            not_pairs += [p for p in inferred.not_pairs
+                          if frozenset({p.positive, p.negative}) not in seen
+                          and {p.positive, p.negative} <= routed]
 
+    parts_on: dict[str, set[str]] = {}
+    for pad in board.pads:
+        if pad.net_name:
+            parts_on.setdefault(pad.net_name, set()).add(pad.ref)
     for positive, negative in candidate_pair_names(sorted(routed)):
         key = frozenset({positive, negative})
-        if key in seen:
+        if key in seen or not (parts_on.get(positive, set())
+                               & parts_on.get(negative, set())):
             continue
         seen.add(key)
         proposals.append((positive, negative, ["net name convention"], 0.6))

@@ -64,6 +64,7 @@ from dataclasses import dataclass, field
 
 from pcbreview import coupling as coupling_module
 from pcbreview import intent as intent_module
+from pcbreview import sense as sense_module
 from pcbreview.findings import Finding, _severity
 from pcbreview.model import Board, Pad, Via
 from pcbreview.schematic import Schematic
@@ -240,6 +241,9 @@ class PlacementContext:
     #: KiCad copper layer -> depth from the board's top face, in mm
     layer_depth: dict[str, float]
     pads_by_ref: dict[str, list[Pad]] = field(default_factory=dict)
+    #: the power-path manifest's paths, when there is one: they say where a
+    #: load current enters and leaves, which `check_kelvin_sense` needs
+    power_paths: tuple = ()
 
     def pads_of(self, reference: str) -> list[Pad]:
         return self.pads_by_ref.get(reference, [])
@@ -941,11 +945,15 @@ def check_kelvin_sense(context: PlacementContext) -> list[Finding]:
     unhelpful — a nearby high-impedance part makes the apparent load offset
     small, which makes a finding *more* likely, not less.
 
-    The better version measures the intervening copper's resistance against the
-    shunt's own value (both are available: track width from the board, copper
-    thickness from the stackup, and the shunt value is usually parseable from
-    its Value field) and reports the error as a percentage of the reading. That
-    is the right check and is not built.
+    So wherever it can be, the finding is **the error in per cent of the
+    reading**, solved from the copper by `sense.reading_error`, and it is ranked
+    by that. It needs a bound stackup, for the copper's thickness, and a shunt
+    whose Value reads as a resistance; it does not need the current, because
+    error and signal grow together. One layout this called `major` for a tap
+    8 mm away really reads 0.15 % wrong, and a closer one reads 1.3 %.
+
+    The distances are the fallback when that cannot be solved, and the finding
+    then says which of the two is missing.
     """
     findings: list[Finding] = []
     sense = sense_pins(context)
@@ -1008,6 +1016,16 @@ def check_kelvin_sense(context: PlacementContext) -> list[Finding]:
         }
         shunt = schematic.bridging_part(reach[first[3]], reach[second[3]],
                                         prefixes=("R",))
+        ohms = sense_module.parse_ohms(shunt.value) if shunt else None
+        if ohms is not None and ohms > sense_module.LOAD_MAX_OHM:
+            # `IN+` and `IN-` are also what a comparator calls its inputs, and
+            # the resistor between them is then part of a threshold.
+            findings.append(_kelvin_not_measured(
+                reference, pins,
+                f"the resistor between its inputs, {shunt.reference}, is "
+                f"{shunt.value}, which is not a current shunt",
+                "a comparator or an op-amp", how))
+            continue
         if shunt is None:
             findings.append(_kelvin_not_measured(
                 reference, pins,
@@ -1033,6 +1051,11 @@ def check_kelvin_sense(context: PlacementContext) -> list[Finding]:
         #: Without it, `sense_pins: 2` and no findings is indistinguishable
         #: from a decline — which is the whole §52.1 failure.
         compared: set[str] = set()
+        #: findings ranked on distance, kept only if no percentage can be had
+        by_distance: list[Finding] = []
+        taps: list[sense_module.Tap] = []
+        offsets: list[str] = []
+        passed: set[str] = set()
         for number, name, sense_pad, sense_net in named:
             side = reach[sense_net]
             # The shunt pad this half of the pair is responsible for, and the
@@ -1069,6 +1092,10 @@ def check_kelvin_sense(context: PlacementContext) -> list[Finding]:
                 entry = entry_candidates[0] if entry_candidates else sense_pad
             else:
                 entry = sense_pad
+            taps.append(sense_module.Tap(
+                landing.net_name, f"{reference}.{number}", entry.designator,
+                landing.designator))
+            passed.update(chain)
 
             # Every other pad on that net is load-current copper.
             others = [p for p in context.board.pads_on_net(landing.net)
@@ -1088,6 +1115,10 @@ def check_kelvin_sense(context: PlacementContext) -> list[Finding]:
             sense_offset = _distance(entry.pos, landing.pos)
             # Past this point the comparison has been made, whatever it says.
             compared.add(number)
+            offsets.append(
+                f"{name}: {entry.designator} joins {sense_offset:.2f} mm from "
+                f"{landing.designator}, the nearest other pad is "
+                f"{carrier.designator} at {load_offset:.2f} mm")
             if sense_offset <= load_offset:
                 continue          # the sense tap is the closer connection
 
@@ -1099,7 +1130,7 @@ def check_kelvin_sense(context: PlacementContext) -> list[Finding]:
 
             route = " -> ".join((f"{reference}.{number}",) + chain
                                 + (shunt.reference,))
-            findings.append(Finding(
+            by_distance.append(Finding(
                 check="kelvin_sense", severity=severity, score=score,
                 title=(f"{reference}.{number} ({name}) reaches {shunt.reference} "
                        f"{sense_offset:.2f} mm from its pad, while the load "
@@ -1138,6 +1169,18 @@ def check_kelvin_sense(context: PlacementContext) -> list[Finding]:
                                f"copper's resistance as a fraction of the "
                                f"shunt's")))
 
+        solved, why_not = _reading_error(context, reference, shunt, taps,
+                                         len(named), passed)
+        if solved is not None:
+            findings.append(_kelvin_error(reference, shunt, solved, offsets,
+                                          len(named), how, pins))
+            continue
+        for finding in by_distance:
+            finding.detail.append(
+                f"ranked on distance, which is a poor measure of the error: "
+                f"the error itself could not be solved, {why_not}")
+        findings += by_distance
+
         # One statement per part that the comparison ran, whatever it said.
         # A pin whose tap is the closer connection, or whose offset is under
         # the threshold, produces no finding of its own — so without this a
@@ -1157,7 +1200,9 @@ def check_kelvin_sense(context: PlacementContext) -> list[Finding]:
                            "its value matching a current-sense amplifier "
                            "family, with inputs named bare + and -"),
                         "'measured and within limits' — not the same statement "
-                        "as a check that declined to measure"],
+                        "as a check that declined to measure",
+                        f"these are distances and not the error, which could "
+                        f"not be solved {why_not}"],
                 measurement={"part": reference, "measured": True,
                              "identified_by": how,
                              "shunt": shunt.reference,
@@ -1166,6 +1211,82 @@ def check_kelvin_sense(context: PlacementContext) -> list[Finding]:
                       "pad to where the sense path joins and to the nearest "
                       "load pad"))
     return findings
+
+
+def _reading_error(context, reference, shunt, taps, inputs, passed):
+    """(`sense.ReadingError`, None), or (None, the reason there is none)."""
+    if len(taps) != inputs or len({t.net for t in taps}) < 2:
+        return None, "because only one side of the pair was traced to the shunt"
+    ohms = sense_module.parse_ohms(shunt.value)
+    if ohms is None:
+        return None, (f"because {shunt.reference}'s value, {shunt.value!r}, "
+                      f"does not read as a resistance")
+
+    def solve():
+        try:
+            return sense_module.reading_error(
+                context.board, shunt.reference, ohms, taps,
+                skip={reference, *passed}, paths=context.power_paths), None
+        except sense_module.SenseError as exc:
+            return None, f"because {exc}"
+
+    # `coverage()` runs every check a second time, and this one solves.
+    memo = getattr(context.board, "memo", None)
+    if memo is None or getattr(context.board, "stackup", None) is None:
+        return None, "because no stackup is bound"
+    key = ("sense_error", reference, shunt.reference,
+           tuple((t.tap_pad, t.shunt_pad) for t in taps),
+           tuple(p.name for p in context.power_paths))
+    return memo(key, solve)
+
+
+def _kelvin_error(reference, shunt, solved, offsets, inputs, how, pins) -> Finding:
+    """One finding per amplifier: its reading error, and where it comes from."""
+    severity, score = _severity(solved.percent, sense_module.ERROR_MINOR_PCT,
+                                sense_module.ERROR_MAJOR_PCT)
+    declared = all(s.declared for s in solved.sides)
+    worst = max(solved.sides, key=lambda s: s.ohm)
+    detail = [
+        f"{s.tap.sense_pin} taps `{s.tap.net}` at {s.tap.tap_pad}: "
+        f"{s.ohm * 1e6:.0f} uohm of load-carrying copper between it and "
+        f"{s.tap.shunt_pad}, with the load at {s.load}"
+        + (f" (on a {s.cell_mm:g} mm grid, because this net is large; a coarse "
+           f"grid can only overstate it)" if s.cell_mm > sense_module.CELL_MM
+           else "")
+        for s in solved.sides]
+    detail += offsets
+    detail.append(f"{shunt.reference} is {shunt.value} "
+                  f"({solved.shunt_ohm * 1e3:g} mohm); a trip set to 10 A acts "
+                  f"at {solved.trip_at(10.0):.2f} A")
+    pad = next((p for *_, p, _ in pins if p.net_name), None)
+    return Finding(
+        check="kelvin_sense", severity=severity, score=score,
+        title=(f"{reference} reads {solved.percent:.2f}% too high across "
+               f"{shunt.reference}"
+               + (", within limits" if severity == "info" else
+                  f", nearly all of it from {worst.tap.sense_pin}'s side"
+                  if worst.ohm > 0.8 * sum(s.ohm for s in solved.sides) else "")),
+        nets=[s.tap.net for s in solved.sides],
+        location=pad.pos if pad else None, detail=detail,
+        measurement={"part": reference, "measured": True,
+                     "identified_by": how, "shunt": shunt.reference,
+                     "shunt_ohm": solved.shunt_ohm,
+                     "error_pct": round(solved.percent, 3),
+                     "sides": [{"pin": s.tap.sense_pin, "net": s.tap.net,
+                                "tap": s.tap.tap_pad, "uohm": round(s.ohm * 1e6, 1),
+                                "load": s.load} for s in solved.sides],
+                     "pins_compared": inputs},
+        basis=("the copper of each shunt net solved on every layer at once "
+               "(`dcflow`); each side's transfer resistance between the tap and "
+               "the shunt's own pad, over the shunt's value. Both scale with "
+               "the current, so the percentage does not need one"),
+        assumption=(None if declared else
+                    "the load connects at the worst of the parts that could "
+                    "carry it, because no power path is declared for these nets"),
+        intent_needed=("how accurate this reading has to be"
+                       + ("" if declared else
+                          ", and where the load current really enters and "
+                          "leaves — a power path says so")))
 
 
 # ---------------------------------------------------------------------------
@@ -1654,7 +1775,8 @@ CHECKS = {
 }
 
 
-def analyse(board: Board, schematic: Schematic) -> list[Finding]:
+def analyse(board: Board, schematic: Schematic,
+            power_paths=()) -> list[Finding]:
     """Run every placement check. Needs both a board and a schematic.
 
     A schematic is not optional here the way it is for the layout audit: every
@@ -1662,6 +1784,7 @@ def analyse(board: Board, schematic: Schematic) -> list[Finding]:
     crystal — and the board alone does not say.
     """
     context = build_context(board, schematic)
+    context.power_paths = tuple(power_paths)
     findings: list[Finding] = []
     for function in CHECKS.values():
         findings.extend(function(context))
@@ -1680,7 +1803,7 @@ def _measured_count(findings: list[Finding], key: str) -> int:
                if f.measurement.get("measured"))
 
 
-def coverage(board: Board, schematic: Schematic) -> dict:
+def coverage(board: Board, schematic: Schematic, power_paths=()) -> dict:
     """What each check found to look at, so a zero can be read correctly.
 
     **Every `<thing>` here that a check can skip past has a `<thing>_measured`
@@ -1693,6 +1816,7 @@ def coverage(board: Board, schematic: Schematic) -> dict:
     feedback pin that neither half of `check_regulator_feedback` ever touched.
     """
     context = build_context(board, schematic)
+    context.power_paths = tuple(power_paths)
     feedback = check_regulator_feedback(context)
     kelvin = check_kelvin_sense(context)
     esd = check_esd_position(context)

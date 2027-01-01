@@ -232,6 +232,12 @@ class Declaration:
     #: state — not the tool's to assume. IPC-2152 already takes rise as a
     #: parameter, so honouring it per net is plumbing rather than new physics.
     rise_c: float | None = None
+    #: What this net sits at, and the most it can reach: 12 V nominal, 14.4 V
+    #: with the charger on. `voltages` follows both through the schematic.
+    voltage_v: float | None = None
+    voltage_max_v: float | None = None
+    #: This supply can be off while others are on.
+    switched: bool = False
 
 
 @dataclass
@@ -239,9 +245,13 @@ class NetIntent:
     """Everything the user said about what their nets are for."""
     declarations: list = field(default_factory=list)
     source_path: object = None
+    #: limits the user set on a measured quantity, by name — see `LIMITS`
+    limits: dict = field(default_factory=dict)
+    #: nets the user says are the two halves of one differential pair
+    pairs: list = field(default_factory=list)
 
     def __bool__(self) -> bool:
-        return bool(self.declarations)
+        return bool(self.declarations or self.limits or self.pairs)
 
     def find(self, net: str):
         """The first declaration matching `net`, or None. First wins, so a
@@ -253,6 +263,18 @@ class NetIntent:
 
 
 _VALID_CLASSES = ("protocol", "power", "other")
+
+#: Limits a user may set, and what each is a limit on. A limit is a number on
+#: something this measures, which is why it is allowed where typing a severity
+#: is not: the severity still comes from the measurement.
+LIMITS = {
+    "crosstalk_pct": "noise at a chip's input, in per cent of the "
+                     "neighbours' swing",
+}
+
+#: What `kind` can say about how a net behaves. Free text is still accepted;
+#: these are the words a check acts on.
+KIND_WORDS = ("switching", "quiet")
 
 
 def load_intent(path) -> NetIntent:
@@ -286,11 +308,13 @@ def load_intent(path) -> NetIntent:
     # manifests — which is every one in the corpus — decode identically either
     # way, so this changes nothing except the case it was getting wrong.
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or "nets" not in data:
+    if not isinstance(data, dict) or not {"nets", "limits", "pairs"} & set(data):
         raise NetIntentError(f"{path} is not a net-intent manifest (needs 'nets')")
+    limits = _limits(path, data.get("limits"))
+    pairs = _pairs(path, data.get("pairs"))
 
     declarations = []
-    for index, entry in enumerate(data["nets"] or []):
+    for index, entry in enumerate(data.get("nets") or []):
         if not isinstance(entry, dict):
             raise NetIntentError(f"{path}: entry {index} is not a mapping")
         pattern = entry.get("match")
@@ -334,11 +358,65 @@ def load_intent(path) -> NetIntent:
                 f"{path}: '{pattern}' allows a {rise_c} C rise but states no "
                 f"`current_a`. A permitted rise on its own changes nothing and "
                 f"reads as though the net had been checked")
+        voltage_v = _number(path, pattern, entry, "voltage_v")
+        voltage_max_v = _number(path, pattern, entry, "voltage_max_v")
+        if voltage_max_v is not None and voltage_v is None:
+            raise NetIntentError(
+                f"{path}: '{pattern}' has a `voltage_max_v` and no "
+                f"`voltage_v`; state what it normally sits at as well")
+        if voltage_max_v is not None and abs(voltage_max_v) < abs(voltage_v):
+            raise NetIntentError(
+                f"{path}: '{pattern}' has voltage_max_v={voltage_max_v:g}, "
+                f"which is less than its voltage_v={voltage_v:g}")
+        switched = entry.get("switched", False)
+        if not isinstance(switched, bool):
+            raise NetIntentError(
+                f"{path}: '{pattern}' has switched={switched!r}; it must be "
+                f"true or false")
         declarations.append(Declaration(
             match=str(pattern), net_class=net_class,
             kind=entry.get("kind"), note=note,
-            current_a=current_a, rise_c=rise_c))
-    return NetIntent(declarations=declarations, source_path=path)
+            current_a=current_a, rise_c=rise_c, voltage_v=voltage_v,
+            voltage_max_v=voltage_max_v, switched=switched))
+    return NetIntent(declarations=declarations, source_path=path,
+                     limits=limits, pairs=pairs)
+
+
+def _limits(path, raw) -> dict:
+    """The `limits:` block. An unknown name is refused: a limit nobody reads
+    would look like one that was met."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise NetIntentError(f"{path}: `limits` must be a mapping")
+    unknown = sorted(set(raw) - set(LIMITS))
+    if unknown:
+        raise NetIntentError(f"{path}: unknown limit(s) {', '.join(unknown)}; "
+                             f"known: {', '.join(LIMITS)}")
+    return {key: _positive_number(path, "limits", raw, key) for key in raw}
+
+
+def _pairs(path, raw) -> list[tuple[str, str]]:
+    out = []
+    for entry in raw or []:
+        if (not isinstance(entry, (list, tuple)) or len(entry) != 2
+                or not all(isinstance(n, str) and n for n in entry)):
+            raise NetIntentError(f"{path}: each entry of `pairs` is two net "
+                                 f"names, e.g. [\"/D+\", \"/D-\"]; got {entry!r}")
+        out.append(tuple(entry))
+    return out
+
+
+def _number(path, pattern, entry: dict, key: str):
+    """Any finite number, or `None`. A supply may well be negative."""
+    value = entry.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise NetIntentError(
+            f"{path}: '{pattern}' has {key}={value!r}, which is not a number. "
+            f"Give bare volts, no unit")
+    return float(value)
 
 
 def _positive_number(path, pattern, entry: dict, key: str):

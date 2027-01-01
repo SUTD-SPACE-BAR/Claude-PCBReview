@@ -5,7 +5,7 @@ come from. **This is the document to read before changing a threshold or
 adding a check.** For what the tool does and how to run it, see
 [README.md](README.md); for installing it, [INSTALL.md](INSTALL.md).
 
-**Status: complete and packaged.** 30 checks over three entry points. The
+**Status: complete and packaged.** 35 checks over three entry points. The
 suite is the contract — see README for the current count and what a clean
 install prints.
 
@@ -38,7 +38,8 @@ numpy/shapely, and the analysis side needs the opposite.
 
 ```
 extract.py   under KiCad's Python 3.9  ──►  normalised JSON (mm)
-     │  the ONLY file that imports pcbnew
+     │  the only extraction that imports pcbnew; `twins_kicad.py` and
+     │  `pinassign/export_kicad.py` run there too, and nothing imports any
      ▼
 model.py     under your Python 3.13 (shapely, numpy, scipy)
 stackup.py   Gate 1 — refuses to run without a validated stackup
@@ -72,6 +73,25 @@ render.py    one picture: KiCad's own plot, dimmed, with a finding's copper and
 pictures.py  the pictures every review draws: the board, one per group, the
              worst findings, the power-path maps. Selection is code, like report/
 run.py       the command an agent types: all of the above, once
+     │
+     ▼  two versions of one board
+against.py     the whole answer: what changed, and did it break anything?
+boarddiff.py   copper, parts and nets    grounddiff.py  ground that went away
+kicaddiff.py   only NEW DRC/ERC messages squeeze.py     pours that resist more
+sidebyside.py  before and after, with the difference outlined
+     ▼  one question each, sharing the model and the solvers above
+pinfacts.py    what a net is doing: switch nodes, gate returns, power nets
+noise.py       signals at switching pours      sense.py    reading error, per cent
+ringing.py     a driven line as routed         router.py   a route, or what blocks it
+returns.py     ground layers, fast nets, cuts  tidy.py     parallel, evenly spaced
+autoroute.py   goals in, solutions out         widen.py    wide where it fits, necks
+routeview.py   several routings, side by side  strayfield.py  current at a compass
+heatlevels.py  several loads, and the time     probe.py    one point, every layer
+voltages.py    every net's volts               circuits.py three faults in a netlist
+partmerge.py   one part instead of two         landpattern.py  a footprint read back
+stackclash.py  two stacked boards              twins.py    two copies, compared
+blocks.py      "the same in both copies"       pinassign/  microcontroller pins
+native/        the two C++ programs, compiled on first use
 ```
 
 **The split that matters is `audit.py` / `report/`.** The audit measures and
@@ -81,9 +101,11 @@ reported different things. `report/generate.py` is those rules written down.
 A renderer may reorder and a model may write prose above it; neither may add to
 the selection or take from it.
 
-Isolating `pcbnew` to one file matters: the SWIG bindings are deprecated and
-due for removal in KiCad 11. Replacing `extract.py` with a pure S-expression
-reader would leave every analysis untouched.
+Isolating `pcbnew` matters: the SWIG bindings are deprecated and due for
+removal in KiCad 11. Replacing `extract.py` with a pure S-expression reader
+would leave every review analysis untouched. The other two files that need it
+are single tools: comparing two copies as finished shapes, and the pin search's
+own snapshot of a board.
 
 ## Usage
 
@@ -186,12 +208,12 @@ report = audit_files("board.kicad_pcb", "stackup.yaml", "board.kicad_sch")
 | | `.nets` is `dict[int, Net]` — iterating gives **ints**. Use `.nets.values()` | ~~`for n in board.nets: n.code`~~ |
 | `Track` | `.net` (int), `.net_name`, `.layer`, `.width_mm`, `.kind`, `.start`, `.end`, `.length_mm`, `.centreline`, `.copper` | |
 | `Via` | `.net` (int), `.net_name`, `.pos` (**a plain tuple** — `v.pos[0]`, never `v.pos.x`), `.drill_mm`, `.layers`, `.width_on(layer)`, `.pad_on(layer)` | ~~`.pos.x`~~ |
-| `Pad` | `.net`, `.net_name`, **`.ref`** (the footprint it belongs to), `.number`, **`.designator`** (`"C1.1"`), `.pos`, **`.copper`** (a shapely `Polygon`), `.copper_layers`, `.is_smd`, `.is_plated_hole` | ~~`.footprint`~~, ~~`.footprint_ref`~~, ~~`.reference`~~, ~~`.key`~~, ~~`.polygon`~~ |
-| `Zone` | `.net`, `.net_name`, `.layers` (**list**), `.outline`, `.fill_on(layer)`, `.is_rule_area` | ~~`.layer`~~, ~~`._fills`~~, ~~`.polygon`~~, ~~`.area_mm2`~~ |
+| `Pad` | `.net`, `.net_name`, **`.ref`** (the footprint it belongs to), `.number`, `.pin_function`, `.pin_type`, **`.designator`** (`"C1.1"`), `.pos`, **`.copper`** (a shapely `Polygon`), `.copper_layers`, `.is_smd`, `.is_plated_hole` | ~~`.footprint`~~, ~~`.footprint_ref`~~, ~~`.reference`~~, ~~`.key`~~, ~~`.polygon`~~ |
+| `Zone` | `.net`, `.net_name`, `.layers` (**list**), `.outline`, `.fill_on(layer)`, `.is_rule_area`, `.forbids` | ~~`.layer`~~, ~~`._fills`~~, ~~`.polygon`~~, ~~`.area_mm2`~~ |
 | `Track` (again) | `.width_mm`, not `.width` | ~~`.width`~~ |
 | `Footprint` (again) | `.pos`, not `.position` or `.x`/`.y`; `.ref`, not `.reference` | ~~`.position`~~, ~~`.reference`~~ |
 | `Via` (again) | `.width_on(layer)` / `.width_by_layer`, not a single diameter | ~~`.diameter_mm`~~ |
-| `Footprint` | `.ref`, `.value`, `.lib_id`, `.pos`, `.pads` | ~~`.x`, `.y`~~ |
+| `Footprint` | `.ref`, `.value`, `.lib_id`, `.pos`, `.pads`, `.body`, `.courtyard`, `.height_mm` | ~~`.x`, `.y`~~ |
 | `Finding` | `.check`, `.title` (str), `.severity`, `.score`, `.nets`, `.layers`, `.detail` (**`list[str]`**), `.basis`, `.assumption`, `.intent_needed`, `.measurement`, `.summary()` (**a method**) | ~~`.message`~~ |
 | `AuditReport` | `.findings`, `.checks`, `.assumptions`, `.summary()`, `.report(grouped=True)`, `.net_classes`, `.net_class_map` | |
 | `CheckResult` | `.name`, `.ran`, `.findings` (a **count**), `.note`, `.skipped_because` | ~~`.coverage`~~ |
@@ -686,7 +708,8 @@ falling out of routed geometry.
 
 **Reported to ranking accuracy, not spec-compliance accuracy**, and the output
 says so. Terminations are assumed matched at both ends and real CMOS is not (a
-high-impedance receiver roughly doubles the near-end figure); the edge rate is
+high-impedance receiver roughly doubles the near-end figure, so every finding gives both,
+and a user's limit is held against the doubled one); the edge rate is
 an assumption until the intent manifest supplies one; only same-layer coupling
 is measured.
 
@@ -991,6 +1014,81 @@ instead of once per picture. On a 140 x 45 mm four-layer board the review took
 138 s and 168 s with its 27 pictures; the browser screenshot is most of a
 picture once its plot is cached.
 
+## Two versions, and the single-question tools
+
+What each one computes, what holds its answer up, and which numbers in it are a
+judgement. All of the tests below run on invented boards whose answer can be
+worked out by hand (`tests/maker.py`).
+
+| module | the model | checked against | judgement calls |
+|---|---|---|---|
+| `boarddiff` | tracks by net, layer, sorted ends, bend and width; vias and pads by place; nets with the same pads under another name are renames first | a reversed track is no change; a renamed net is not every track replaced | a pour is listed past 0.05 mm2 and 0.2%: KiCad's filler does not repeat itself |
+| `grounddiff` | each unchanged track in 0.05 mm steps against the ground poured directly above and below, old and new | a 3 mm slot reads 3.0 mm | under 0.10 mm lost is a refill |
+| `squeeze` | `dcflow` between the same terminals on both boards | a half-cut strip against its squares | listed past 5% |
+| `kicaddiff` | messages by type and items; **opens and shorts by net**, because KiCad picks which two pieces it names | one unrouted net is one message, whichever pieces are named | — |
+| `sense` | transfer resistance of the copper between tap and shunt pad, by reciprocity, over the shunt's value | `I x R_sheet x squares` on a strip to 3%; the direct solve to 0.1% | minor at 1%, major at 5% |
+| `noise` | each signal track against poured switching copper one layer away, or within 0.3 mm beside it; pF from the stackup's dielectric | 7 mm over reads 7.0; a plane between reads none | minor at 2 mm, major at 10 mm, as `return_path` |
+| `ringing` | the routed net as 1 mm LC pieces, each with its own solved impedance, leapfrogged behind the driver's resistance | an open line's first peak, `2 V Z0/(Z0+R)`, to 1%; a matched line flat to 1.5% | the fast chip is 40% of the datasheet's edge |
+| `heatlevels` | `boardheat`, repeated until the surface coefficient and the rise agree; the time by marching the same model | energy in against energy out; the time against `-RC ln(1 - T/T_inf)` to 6% | the curve is anchored to `boardheat`'s fitted coefficient at a 20 C rise |
+| `router` | a 0.1 mm grid with the points between, negotiated congestion; the answer is then checked against true shapes by code that shares nothing with the grid | walls with gaps of known width | the defaults where no net class states a rule |
+| `returns` | ground cover and routed length per layer; the return as three heights to each side; between two grounds it divides by distance | a track across a plane, and a hole of known width | ground from 40% cover and under 45% of the busiest layer's tracks; a ground counts from a quarter of the return |
+| `tidy` | each track in 0.1 mm steps against the nearest parallel track on each side | lines drawn at one spacing and at two | beside is within 1.5 mm; even is within 0.06 mm |
+| `strayfield` | the currents `dcflow` solves, cell by cell and via by via, by Biot and Savart | a 200 mm track against `mu0 I / 2 pi r` to 2% | the sensing element 0.5 mm above the board |
+| `voltages` | declared, named, or bounded: nets joined by R, L and beads settle together under the highest thing that feeds them; a rating is the ordered part's, by its code, before the schematic's | dividers, filtered rails, bootstraps | bias at 50% and 80% of a rating; nothing on a bound is above minor, and a resistor needs both ends known |
+| `stackclash` | gap less tolerance, both heights and the solder under each | by hand | parts within 0.3 mm sideways face each other; pads-only parts grown 0.25 mm |
+| `twins` | finished shapes on every layer, in KiCad's own polygon engine | a 0.5 mm longer track, and one drill | differences under 2 um are arc rounding |
+| `partmerge` | every split over up to three offers, with breaks and fees | by hand | 1.5x voltage margin, a fee of 3.00 |
+| `pinassign` | see its docstring and `docs/skill/pins.md` | a board with a known best answer | the weights, which are the user's |
+
+**Why `heatlevels` is anchored and not taken from a textbook.** Laminar convection,
+`1.42 (dT/L)^0.25`, plus radiation at an emissivity of 0.9 gives about 12 W/m2K at a
+20 C rise. `boardheat` needs 8.1 to reproduce IPC-2152's measurements. Used as it is,
+the textbook curve would make every board read a third cooler here than everywhere else
+in this tool, in the unsafe direction. Only its *shape* is used.
+
+**What the net facts replaced.** `kelvin_sense` measured distance, and called a 0.15%
+error major. `impedance` judged ground and 3.3 V. `reference_split` ranked motor
+outputs. `layer_transition` called a high-side gate over its own switch node a fault.
+`differential_pair` took any two pins ending in `+`/`-`, `P`/`N` or `H`/`L`, and of 19
+on one board 3 were pairs. Each now asks `pinfacts` or `intent.is_line_pair` first, and
+**lists what it set aside**.
+
+**The router writes nothing**, by the design rule below. It prints a route and draws it.
+
+**How `autoroute` iterates.** A round is six or eight tries with different orders and
+weights. Each is routed, widened, checked on true shapes and measured, and what it missed
+turns into the weights of the next: a net with too many vias pays double for one, a net
+without ground double for lost ground, a net that is too long stops caring who is beside
+it. Three tries of four go on from the nearest misses and the fourth looks elsewhere. Going
+on is meant literally: the router starts from that try's tracks, and only the nets that
+still clash move, and those near them. On one crowded board four such tries of six settled
+what a fresh start had left with eight nets clashing. What is filed is the nearest a try
+came, and not where it happened to stop.
+Wide nets are laid first, in full, in half, or not at all: wide copper that is there first
+is wide, and it also walls in the pins behind it. A try that has walled one in shows it in
+seconds and starts again with less. The size of a round does not depend on the number of
+processors, and time is processor time, so the same goals give much the same answer on
+another computer. KiCad gets the last word: each solution is laid on a copy by
+`kicadwrite.py`, and DRC errors on copper that the board did not have before make it a
+near miss.
+
+**How the router chooses.** Every legal answer costs its length, its vias,
+double in a ground layer, double for a fast trace over a gap in its ground, less a share
+`--parallel` beside another track, whatever the spacing. A via is 5 mm and a corner next to nothing. Nets that
+run near each other are also lifted two to four at a time and laid again together,
+because one at a time a pair never moves over to join a third; that, and not the weight,
+is where bundles come from. From Python, `Field(planes={net: layer})` joins a net to a
+layer that is all its own copper by a via to anywhere on it, which is how a ground pad
+reaches its plane. The rule that a track may not cut the ground under a
+fast trace is an overlap between two layers and is negotiated like one, so it holds
+between two nets that are both being routed. Tidiness may choose between answers and
+never be why there is none: it is let go when nets do not settle, and comes back for the
+last pass. The weights are judgement; the three measures in the score are not.
+
+**What the netlist check against KiCad's own found.** Held pin by pin against KiCad's
+netlist, two readings here were wrong: `PWR_FLAG` joined the supplies it sits on, and a
+symbol edited in place had no pins. `tests/test_symbols.py` keeps both.
+
 ## Physics (`physics.py`)
 
 Microstrip comes from **scikit-rf** (Hammerstad-Jensen + Kirschning-Jansen
@@ -1052,7 +1150,9 @@ below which conductor loss is understated (Z₀ stays valid).
 - **The model exposes geometry, not conclusions.** Analyses build on it; it
   makes no judgements.
 - **Never mutate the user's board.** `run_drc(save_board=True)` exists but is
-  never the default, and is covered by a test.
+  never the default, and is covered by a test. The router prints and draws a
+  route and has no way to save one. `autoroute` lays routes on a copy of the project
+  that it makes itself, and `kicadwrite.py` refuses the original by path.
 - **Never write into the user's project tree.** Extraction caches live in
   `.cache/` here, keyed by a hash of the board path.
 - **Cross-validate against KiCad** wherever KiCad has an opinion.
@@ -1079,8 +1179,8 @@ stands on its own.
 
 Two interpreters, and they cannot be merged: KiCad's bundled Python has
 `pcbnew` and no numpy/shapely, and every analysis downstream of `extract.py`
-needs the opposite. `extract.py` is the only file that imports `pcbnew`, and it
-runs as a subprocess under KiCad's interpreter.
+needs the opposite. `extract.py` and two single tools import `pcbnew`, and they
+run as subprocesses under KiCad's interpreter.
 
 KiCad's Python is found automatically — explicit argument, then
 `$PCBREVIEW_KICAD_PYTHON`, then per-platform locations, each *probed* with

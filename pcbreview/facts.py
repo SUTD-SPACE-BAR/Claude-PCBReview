@@ -75,7 +75,10 @@ class IntentError(Exception):
 def _declaration_dict(declaration) -> dict:
     return {"match": declaration.match, "net_class": declaration.net_class,
             "kind": declaration.kind, "note": declaration.note,
-            "current_a": declaration.current_a, "rise_c": declaration.rise_c}
+            "current_a": declaration.current_a, "rise_c": declaration.rise_c,
+            "voltage_v": declaration.voltage_v,
+            "voltage_max_v": declaration.voltage_max_v,
+            "switched": declaration.switched}
 
 
 def read_intent(path) -> tuple[list, str | None]:
@@ -385,6 +388,10 @@ class Edit:
     note: str | None = None
     current_a: float | None = None
     rise_c: float | None = None
+    kind: str | None = None
+    voltage_v: float | None = None
+    voltage_max_v: float | None = None
+    switched: bool | None = None
     #: Remove this net's exact-match declaration instead of writing one.
     remove: bool = False
 
@@ -407,14 +414,17 @@ def _entry_lines(entry: dict) -> list[str]:
     for key in ("kind", "note"):
         if entry.get(key):
             lines.append(f"    {key}: {_quote(entry[key])}")
-    for key in ("current_a", "rise_c"):
+    for key in ("current_a", "rise_c", "voltage_v", "voltage_max_v"):
         value = entry.get(key)
         if value is not None:
             lines.append(f"    {key}: {value:g}")
+    if entry.get("switched"):
+        lines.append("    switched: true")
     return lines
 
 
-def _render(entries: list[dict]) -> str:
+def _render(entries: list[dict], limits: dict | None = None,
+            pairs: list | None = None) -> str:
     # **Deliberately pure ASCII.** The user's own `note` may be anything and is
     # written as UTF-8; this preamble stays ASCII so that the fixed part of the
     # file cannot be what a mis-configured reader trips over. §11A.4 is the
@@ -439,10 +449,20 @@ def _render(entries: list[dict]) -> str:
         "# ampacity from a statement about copper into a verdict. `rise_c`",
         "# defaults to 10 C, deliberately strict.",
         "#",
+        "# `voltage_v` and `voltage_max_v` are what a supply sits at and the",
+        "# most it reaches. `switched: true` says it can be off while others",
+        "# are on. `kind: switching` marks a net that swings hard.",
+        "#",
         "# First match wins, so an exact net name above a glob overrides it.",
         "",
-        "nets:",
     ]
+    if limits:
+        lines += ["limits:", *(f"  {key}: {value:g}"
+                               for key, value in sorted(limits.items())), ""]
+    if pairs:
+        lines += ["pairs:", *(f"  - [{_quote(a)}, {_quote(b)}]"
+                              for a, b in pairs), ""]
+    lines.append("nets:")
     if not entries:
         lines.append("  []")
         return "\n".join(lines) + "\n"
@@ -496,7 +516,12 @@ def _validated(entry: dict) -> dict:
             f"as though the net had been checked")
     return {"match": entry["match"], "net_class": net_class,
             "kind": (entry.get("kind") or None), "note": note,
-            "current_a": current_a, "rise_c": rise_c}
+            "current_a": current_a, "rise_c": rise_c,
+            # `load_intent` judges these: it validates the whole file before
+            # it lands, and a voltage has no per-field rule of its own.
+            "voltage_v": entry.get("voltage_v"),
+            "voltage_max_v": entry.get("voltage_max_v"),
+            "switched": bool(entry.get("switched"))}
 
 
 def _merge(existing: list, edits: list[Edit]) -> tuple[list[dict], list[str]]:
@@ -526,10 +551,16 @@ def _merge(existing: list, edits: list[Edit]) -> tuple[list[dict], list[str]]:
                              f"declaration of its own")
             continue
         row = {"match": edit.net, "net_class": edit.net_class,
-               "kind": None, "note": edit.note,
-               "current_a": edit.current_a, "rise_c": edit.rise_c}
+               "kind": edit.kind, "note": edit.note,
+               "current_a": edit.current_a, "rise_c": edit.rise_c,
+               "voltage_v": edit.voltage_v,
+               "voltage_max_v": edit.voltage_max_v, "switched": edit.switched}
         if at is not None:
-            row["kind"] = entries[at].get("kind")
+            # What the edit did not mention stays as it was declared. A
+            # current added today must not erase a voltage stated yesterday.
+            for key in ("kind", "voltage_v", "voltage_max_v", "switched"):
+                if row[key] is None:
+                    row[key] = entries[at].get(key)
             entries[at] = row
             notes.append(f"{edit.net}: declaration updated")
             continue
@@ -549,7 +580,8 @@ def _merge(existing: list, edits: list[Edit]) -> tuple[list[dict], list[str]]:
     return entries, notes
 
 
-def write_intent(project, edits: list[Edit]) -> dict:
+def write_intent(project, edits: list[Edit],
+                 limits: dict | None = None) -> dict:
     """Write `<board>.netintent.yaml`. **The only writer in this module.**
 
     Never `review/proposed.netintent.yaml`, and never a promotion of it: the
@@ -583,7 +615,13 @@ def write_intent(project, edits: list[Edit]) -> dict:
             f"will not be overwritten: {error}")
 
     merged, notes = _merge(existing, edits)
-    document = _render([_validated(entry) for entry in merged])
+    # The two blocks that are not about one net. Read back from the file and
+    # written out again, or declaring a net would silently drop them.
+    kept = (netclass_module.load_intent(target) if target.exists()
+            else netclass_module.NetIntent())
+    limits = {**kept.limits, **(limits or {})}
+    document = _render([_validated(entry) for entry in merged], limits,
+                       kept.pairs)
 
     temp = target.with_suffix(target.suffix + ".writing")
     temp.write_text(document, encoding="utf-8")
@@ -634,12 +672,18 @@ only ones where an answer changes a severity.
                  lands, and a hand-written one is copied aside once before the
                  first overwrite
   --remove NET   drop NET's own declaration
+  --limit NAME=N set a limit on something this measures, for the whole board.
+                 crosstalk_pct=9 is noise at a chip's input, in per cent of the
+                 neighbours' swing; the review then ranks against your number
   --force        write a declaration even though it matches no net here
 
-SPEC is `net=class` plus optional `,current=A`, `,rise=C`, `,note=text`:
+SPEC is `net=class` plus optional `,current=A`, `,rise=C`, `,voltage=V`,
+`,vmax=V`, `,switched=yes`, `,kind=switching` and `,note=text`:
 
   --declare "/CH1_DRAIN=other,current=1.65,rise=40,note=fires for 1 s"
   --declare "/SCL=protocol"
+  --declare "+12V=power,voltage=12,vmax=14.4"
+  --declare "+5V_AUX=power,voltage=5,switched=yes,note=off in standby"
 
 class is one of: power, protocol, other — `netclass.VALID_CLASSES`, and this
 prints them if you get it wrong. `other` is the only one that LOWERS a
@@ -649,7 +693,9 @@ severity its measurement produced, marked as demoted by you.
 
 #: `--declare` field names, mapped to `Edit`'s. Kept short on purpose: this is
 #: typed by hand at a prompt, and `current_a=` invites `current_a=1.65 A`.
-_DECLARE_FIELDS = {"current": "current_a", "rise": "rise_c"}
+_DECLARE_FIELDS = {"current": "current_a", "rise": "rise_c",
+                   "voltage": "voltage_v", "vmax": "voltage_max_v",
+                   "switched": "switched", "kind": "kind"}
 
 
 def parse_declaration(spec: str) -> Edit:
@@ -703,11 +749,36 @@ def parse_declaration(spec: str) -> Edit:
         except ValueError:
             raise IntentError(
                 f"{spec!r}: {key}={raw!r} is not a number. A bare number, "
-                f"amps or degrees C, no unit") from None
+                f"amps, volts or degrees C, no unit") from None
+
+    switched = fields.get("switched")
+    if switched is not None:
+        words = {"yes": True, "true": True, "no": False, "false": False}
+        if switched.lower() not in words:
+            raise IntentError(f"{spec!r}: switched={switched!r}; say yes or no")
+        switched = words[switched.lower()]
 
     return Edit(net=net, net_class=net_class,
                 note=(note.strip() if note else None),
-                current_a=number("current_a"), rise_c=number("rise_c"))
+                current_a=number("current_a"), rise_c=number("rise_c"),
+                voltage_v=number("voltage_v"),
+                voltage_max_v=number("voltage_max_v"), switched=switched,
+                kind=fields.get("kind"))
+
+
+def parse_limit(spec: str) -> tuple[str, float]:
+    """`crosstalk_pct=9` into its name and number."""
+    name, _, raw = spec.partition("=")
+    if name.strip() not in netclass_module.LIMITS:
+        raise IntentError(f"{spec!r}: unknown limit. Known: " + "; ".join(
+            f"{k} ({v})" for k, v in netclass_module.LIMITS.items()))
+    try:
+        value = float(raw)
+    except ValueError:
+        raise IntentError(f"{spec!r}: {raw!r} is not a number") from None
+    if value <= 0:
+        raise IntentError(f"{spec!r}: a limit must be positive")
+    return name.strip(), value
 
 
 
@@ -760,15 +831,16 @@ def main(argv: list[str]) -> int:
     positional: list[str] = []
     declares: list[str] = []
     removes: list[str] = []
+    limits: list[str] = []
+    collected = {"--declare": declares, "--remove": removes, "--limit": limits}
     index = 1
     while index < len(argv):
         argument = argv[index]
-        if argument in ("--declare", "--remove"):
+        if argument in collected:
             if index + 1 >= len(argv):
                 sys.stderr.write(f"{argument} needs a value\n")
                 return 2
-            (declares if argument == "--declare" else removes).append(
-                argv[index + 1])
+            collected[argument].append(argv[index + 1])
             index += 2
             continue
         if not argument.startswith("--"):
@@ -791,7 +863,7 @@ def main(argv: list[str]) -> int:
     # user's own word; it needs no measurement to record, and making somebody
     # wait a minute for a review before their answer lands is how an answer
     # gets given twice.
-    if declares or removes:
+    if declares or removes or limits:
         try:
             edits = [parse_declaration(spec) for spec in declares]
             edits += [Edit(net=net, net_class="other", remove=True)
@@ -820,7 +892,8 @@ def main(argv: list[str]) -> int:
                     "argument, or set MSYS_NO_PATHCONV=1. `--force` writes it "
                     "anyway.\n")
                 return 2
-            outcome = write_intent(project, edits)
+            outcome = write_intent(project, edits,
+                                   dict(parse_limit(spec) for spec in limits))
         except IntentError as exc:
             sys.stderr.write(f"{exc}\n")
             return 2
@@ -828,6 +901,9 @@ def main(argv: list[str]) -> int:
               f"declaration(s)")
         for note in outcome["notes"]:
             print(f"  {note}")
+        for spec in limits:
+            name, value = parse_limit(spec)
+            print(f"  limit {name} = {value:g}: {netclass_module.LIMITS[name]}")
         if outcome["backup"]:
             print(f"  the hand-written manifest that was there is now "
                   f"{Path(outcome['backup']).name} — a YAML round trip does "

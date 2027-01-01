@@ -370,8 +370,11 @@ class Crosstalk:
                 continue
             # Zero-padded so a run shorter than the window is averaged down,
             # which is the physical behaviour: it never reaches saturation.
-            padded = np.concatenate((np.zeros(samples - 1), profile))
-            window = np.convolve(padded, np.ones(samples) / samples, mode="valid")
+            # A running sum gives the same averages as convolving with a box, in
+            # time that does not grow with the window. On a busy board the
+            # convolution was most of the crosstalk check.
+            running = np.concatenate((np.zeros(samples), np.cumsum(profile)))
+            window = (running[samples:] - running[:-samples]) / samples
             peak = max(peak, float(window.max()))
 
         return CrosstalkEstimate(
@@ -1339,8 +1342,14 @@ def survey(board: Board, ground_nets: set[str],
            cache: SolveCache | None = None,
            rise_time_ps: float = REFERENCE_RISE_TIME_PS,
            victims_exclude: set[str] | None = None,
+           surveyed: list | None = None,
            **kwargs) -> list[VictimCrosstalk]:
     """Every coupled run on the board, solved and ranked.
+
+    ``surveyed`` collects every victim that was looked at, whether or not it
+    reached ``threshold``, so the caller can state the worst value over the
+    whole board. A list of what crossed a threshold does not say how far below
+    it everything else sits.
 
     Ranked on the coupling at ``rise_time_ps``, which is an assumption and is
     carried on every result — see `REFERENCE_RISE_TIME_PS`. It is nonetheless
@@ -1369,6 +1378,8 @@ def survey(board: Board, ground_nets: set[str],
                                 rail_nets=rail_nets, max_gap_mm=max_gap_mm,
                                 min_coupled_mm=min_coupled_mm, cache=cache,
                                 rise_time_ps=rise_time_ps, **kwargs)
+        if surveyed is not None:
+            surveyed.append(victim)
         if victim.worst_fraction >= threshold:
             results.append(victim)
 

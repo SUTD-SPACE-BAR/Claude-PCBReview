@@ -41,6 +41,9 @@ EXCLUDE_NAMES = {
     "dist", "boards_local.py", ".DS_Store",
     # The forbidden-name list is a list of the forbidden names. It stays here.
     "private-names.txt",
+    # Requests from a project and their prototypes. What was taken from them is
+    # in the package; the folder itself is working material.
+    "REQUEST", "COST_EST_REQUEST",
 }
 
 #: Shapes that never ship whatever they are called. A `.kicad_pcb` *is*
@@ -122,6 +125,9 @@ def archive(tree: Path, zip_path: Path) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if {"--help", "-h"} & set(argv):
+        print(__doc__)
+        return 0
     out = Path(argv[argv.index("--out") + 1]) if "--out" in argv \
         else ROOT / "dist"
     tree = out / "pcbreview"

@@ -270,8 +270,15 @@ def extract_symbol_instances(root, lib_pins):
         comp['unit'] = inst_unit
 
         comp['pins'] = []
-        if lib_id in lib_pins:
-            for lp in lib_pins[lib_id]:
+        # A symbol edited in place is saved under its own name, given by
+        # `lib_name`, while `lib_id` still names the library part. Looked up by
+        # `lib_id` alone, those parts had no pins and no net knew of them.
+        drawn = get_str(node, 'lib_name')
+        if drawn not in lib_pins:
+            drawn = lib_id
+        comp['has_symbol'] = drawn in lib_pins
+        if drawn in lib_pins:
+            for lp in lib_pins[drawn]:
                 # Unit 0 is common to every unit; style 0 likewise.
                 if lp.get('unit', 0) not in (0, inst_unit):
                     continue

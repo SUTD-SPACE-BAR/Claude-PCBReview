@@ -11,6 +11,7 @@ geometry or topology it came from, and why it was believed. Never a vibe.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 
 
@@ -95,6 +96,57 @@ class Finding:
         return "\n".join(lines)
 
 
+#: A line this long, found under this many findings, is printed once.
+SHARED_CHARS, SHARED_LEAST = 30, 3
+
+
+def share(blocks: list[list[str]]) -> tuple[list[str], list[list[str]]]:
+    """Findings as text, with every line that several of them repeat said once.
+
+    `blocks` are findings as lines, the first one its title. Returns the shared
+    lines, each with a letter, and the findings again, with "notes a, c" where
+    those lines were. A line that only begins with numbers of its own, and goes
+    on after a dash as the others do, keeps its beginning: "+544 C (note d)".
+
+    **Nothing is left out**, it is only not said 35 times: on a dense board two
+    thirds of a review were the same basis and the same assumption under every
+    finding of a kind, and somebody reads all of it.
+    """
+    def halves(line):
+        head, dash, tail = line.strip().partition(" \u2014 ")
+        return head, tail if dash and len(tail) >= SHARED_CHARS else ""
+
+    whole, ends = Counter(), Counter()
+    for block in blocks:
+        lines = {line.strip() for line in block[1:]}
+        whole.update(line for line in lines if len(line) >= SHARED_CHARS)
+        ends.update({halves(line)[1] for line in lines} - {""})
+    letter: dict[str, str] = {}
+
+    def note(said: str) -> str:
+        if said not in letter:
+            n = len(letter)
+            letter[said] = ("" if n < 26 else chr(96 + n // 26)) + chr(97 + n % 26)
+        return letter[said]
+
+    out = []
+    for block in blocks:
+        kept, notes = [block[0]], []
+        for line in block[1:]:
+            head, tail = halves(line)
+            pad = line[:len(line) - len(line.lstrip())]
+            if whole[line.strip()] >= SHARED_LEAST:
+                notes.append(note(line.strip()))
+            elif ends[tail] >= SHARED_LEAST:
+                kept.append(f"{pad}{head} (note {note(tail)})")
+            else:
+                kept.append(line)
+        if notes:
+            kept.append(f"{pad}notes {', '.join(notes)}")
+        out.append(kept)
+    return [f"{name:>3s}  {said}" for said, name in letter.items()], out
+
+
 @dataclass
 class CheckResult:
     """Whether a check ran, what it cost, and what it found."""
@@ -141,6 +193,9 @@ class AuditReport:
     #: solving again. `None` when no power paths were declared. Not
     #: serialised — its findings are already in `findings`.
     power_paths_result: object = None
+    #: repeated blocks found on this board (`blocks.Block`), kept so the
+    #: schematic review's findings can be matched across the same copies
+    blocks: list = field(default_factory=list)
 
     def of_severity(self, *severities: str) -> list[Finding]:
         return [f for f in self.findings if f.severity in severities]

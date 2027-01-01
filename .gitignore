@@ -16,6 +16,10 @@ private-names.txt
 # The development board registry names real designs (see tests/boards.py).
 boards_local.py
 
+# Requests from a project and their prototypes: working material.
+REQUEST/
+COST_EST_REQUEST/
+
 # Somebody's design, whatever it is called.
 *.kicad_pcb
 *.kicad_sch

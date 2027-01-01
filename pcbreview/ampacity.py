@@ -61,7 +61,7 @@ from shapely.ops import unary_union
 
 from pcbreview import boardheat, dcflow, powerpaths
 from pcbreview import current as current_module
-from pcbreview.findings import Finding, _severity
+from pcbreview.findings import Finding, _severity, share
 
 CHECK = "power_path"
 
@@ -859,9 +859,12 @@ def report(result: AmpacityResult) -> str:
                 for e in envs) + "   own current")
     lines.append("")
     lines.append(f"FINDINGS — {len(result.findings)}")
-    for f in result.findings:
-        lines.append(f.report())
-        lines.append("")
+    notes, blocks = share([f.report().split("\n") for f in result.findings])
+    if notes:
+        lines += ["each note is true of every finding that names its letter:",
+                  *notes, ""]
+    for block in blocks:
+        lines += [*block, ""]
     lines.append("ASSUMPTIONS")
     lines += [f"  - {a}" for a in result.assumptions]
     lines.append(f"\n{result.seconds:.0f} s")

@@ -297,3 +297,10 @@ def test_a_netless_finding_with_no_location_says_so_plainly():
                       severity="info", score=0.0, nets=[], location=None)
     with pytest.raises(render.RenderError, match="names no nets"):
         render.render_finding(None, "x.kicad_pcb", finding, "/tmp/nowhere")
+
+
+def test_an_unknown_option_is_not_taken_for_a_net(capsys):
+    from pcbreview import render
+
+    assert render.main(["render", "b.kicad_pcb", "out", "/A", "--layer", "F.Cu"]) == 2
+    assert "unknown option --layer" in capsys.readouterr().err

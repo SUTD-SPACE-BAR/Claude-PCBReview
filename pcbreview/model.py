@@ -12,6 +12,7 @@ through at full precision.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -396,10 +397,25 @@ class Pad:
     layers: list[str]
     copper_layers: list[str]
     _polygon: list[dict] = field(default_factory=list, repr=False)
+    #: the symbol's own name and type for this pin, as KiCad carries them onto
+    #: the pad ("SW", "power_in"). Empty when the board has never been updated
+    #: from a schematic, or in an extraction older than schema 3.
+    pin_function: str = ""
+    pin_type: str = ""
+    _openings: dict = field(default_factory=dict, repr=False)
 
     @property
     def designator(self) -> str:
         return f"{self.ref}.{self.number}"
+
+    def opening(self, kind: str, side: str) -> MultiPolygon:
+        """The finished `mask` or `paste` opening on the `front` or `back`.
+
+        Empty means there is no opening there: the copper is covered, or no
+        paste is printed. It also means an extraction older than schema 3.
+        """
+        return _as_multipolygon(_polys_from_json(
+            self._openings.get(kind, {}).get(side, [])))
 
     @property
     def is_smd(self) -> bool:
@@ -441,6 +457,34 @@ class Footprint:
     orientation_deg: float
     layer: str
     pads: list[Pad]
+    #: a height written in a footprint field, in mm. KiCad stores none itself.
+    height_mm: float | None = None
+    _courtyard: list[dict] = field(default_factory=list, repr=False)
+    _body: list[dict] = field(default_factory=list, repr=False)
+
+    @cached_property
+    def courtyard(self) -> MultiPolygon:
+        """The courtyard on the footprint's own side; empty if it has none."""
+        return _as_multipolygon(_polys_from_json(self._courtyard))
+
+    @cached_property
+    def body(self) -> MultiPolygon:
+        """The box around the fabrication drawing; empty if there is none."""
+        return _as_multipolygon(_polys_from_json(self._body))
+
+    @cached_property
+    def extent(self) -> tuple[object, str]:
+        """The best outline there is of the part, and which one it is.
+
+        The body where the footprint draws one, then the box around the pads.
+        The courtyard is deliberately not used: it carries assembly clearance,
+        so two parts whose courtyards touch are not two parts that touch.
+        """
+        if not self.body.is_empty:
+            return self.body, "body"
+        if not self.pads:
+            return MultiPolygon(), "none"
+        return unary_union([p.copper for p in self.pads]).envelope, "pads"
 
 
 @dataclass
@@ -456,6 +500,10 @@ class Zone:
     _outline: list[dict] = field(default_factory=list, repr=False)
     _fills: dict[str, list[dict]] = field(default_factory=dict, repr=False)
     _fill_cache: dict = field(default_factory=dict, repr=False, compare=False)
+    #: for a rule area: which of tracks, vias, pads, pours and footprints it
+    #: forbids. `None` when the extraction predates schema 3, which is "not
+    #: known" and must not be read as "forbids nothing".
+    forbids: tuple[str, ...] | None = None
 
     @cached_property
     def outline(self) -> MultiPolygon:
@@ -559,25 +607,37 @@ class Board:
                     size_mm=tuple(p["size_mm"]),
                     orientation_deg=p["orientation_deg"],
                     drill_mm=tuple(p["drill_mm"]), layers=p["layers"],
-                    copper_layers=p["copper_layers"], _polygon=p["polygon"])
+                    copper_layers=p["copper_layers"], _polygon=p["polygon"],
+                    pin_function=p.get("pin_function", ""),
+                    pin_type=p.get("pin_type", ""),
+                    _openings=p.get("openings") or {})
                 for p in fp["pads"]
             ]
             self.footprints.append(Footprint(
                 ref=fp["ref"], value=fp["value"], lib_id=fp["lib_id"],
                 pos=tuple(fp["pos"]), orientation_deg=fp["orientation_deg"],
-                layer=fp["layer"], pads=pads))
+                layer=fp["layer"], pads=pads,
+                height_mm=fp.get("height_mm"),
+                _courtyard=fp.get("courtyard") or [],
+                _body=fp.get("body") or []))
             self.pads.extend(pads)
 
         self.zones: list[Zone] = [
             Zone(id=z["id"], net=z["net"], net_name=z["net_name"], name=z["name"],
                  is_rule_area=z["is_rule_area"], priority=z["priority"],
                  min_thickness_mm=z["min_thickness_mm"], layers=z["layers"],
-                 _outline=z["outline"], _fills=z["fills"])
+                 _outline=z["outline"], _fills=z["fills"],
+                 forbids=(tuple(z["forbids"]) if "forbids" in z else None))
             for z in data["zones"]
         ]
 
+        #: (tracks, vias) that `without_routing` took off this board
+        self.taken_off: tuple[list, list] = ([], [])
         self.connectivity: dict = data.get("connectivity", {})
         self.stackup: Stackup | None = None
+        #: the box this board was cut out of a panel with, or `None` for a
+        #: whole file — see `cropped`
+        self.region: tuple | None = data.get("region")
 
         # Per-net indexes. Every one of these was a linear scan of the whole
         # board, and the coupling survey asks for them once per *net pair* —
@@ -654,9 +714,12 @@ class Board:
                  or json_path.stat().st_mtime < newest_input)
         if stale:
             interpreter = find_kicad_python(kicad_python)
+            # Under a name of its own first: two tools on one new board ran side
+            # by side, and the second read what the first was still writing.
+            part = json_path.with_name(f"{json_path.name}.{os.getpid()}.part")
             try:
                 result = subprocess.run(
-                    [interpreter, str(script), str(pcb_path), str(json_path)],
+                    [interpreter, str(script), str(pcb_path), str(part)],
                     capture_output=True, text=True,
                     timeout=EXTRACT_TIMEOUT_S)
             except subprocess.TimeoutExpired as exc:
@@ -670,7 +733,123 @@ class Board:
             if result.returncode != 0:
                 raise BoardError(
                     f"extraction failed for {pcb_path.name}:\n{result.stderr}")
+            os.replace(part, json_path)
         return cls.from_json(json_path)
+
+    def without_routing(self, nets, region) -> "Board":
+        """This board with the tracks and vias of `nets` taken off inside a box,
+        in memory: for asking how those nets could run instead. Pours stay as
+        they were filled, and what was taken off is remembered, because ground
+        will flow back there (`returns.ground_copper`). A track that crosses the
+        edge of the box stays."""
+        x0, y0, x1, y1 = region
+        nets = set(nets)
+
+        def inside(*points):
+            return all(x0 <= x <= x1 and y0 <= y <= y1 for x, y in points)
+
+        bare = copy.copy(self)
+        bare.tracks = [t for t in self.tracks if t.net_name not in nets
+                       or not inside(t.start, t.end)]
+        bare.vias = [v for v in self.vias
+                     if v.net_name not in nets or not inside(v.pos)]
+        stays = {id(item) for item in (*bare.tracks, *bare.vias)}
+        bare.taken_off = ([t for t in self.tracks if id(t) not in stays],
+                          [v for v in self.vias if id(v) not in stays])
+        bare._tracks_by_net, bare._vias_by_net, bare._memo = {}, {}, {}
+        for item, index in ((bare.tracks, bare._tracks_by_net),
+                            (bare.vias, bare._vias_by_net)):
+            for each in item:
+                index.setdefault(each.net, []).append(each)
+        return bare
+
+    def with_routing(self, tracks=(), vias=()) -> "Board":
+        """This board with more routing on it, in memory. `tracks` are (net name,
+        layer, x0, y0, x1, y1, width) and `vias` (net name, x, y, size, drill)."""
+        more = copy.copy(self)
+        more.tracks, more.vias, more._memo = list(self.tracks), list(self.vias), {}
+        more._tracks_by_net = {k: list(v) for k, v in self._tracks_by_net.items()}
+        more._vias_by_net = {k: list(v) for k, v in self._vias_by_net.items()}
+        on = self.copper_layers
+        for net, layer, x0, y0, x1, y1, width in tracks:
+            code = self._net_by_name[net].code
+            track = Track(-1 - len(more.tracks), code, layer, width, "segment",
+                          (x0, y0), (x1, y1), net_name=net)
+            more.tracks.append(track)
+            more._tracks_by_net.setdefault(code, []).append(track)
+        for net, x, y, size, drill in vias:
+            code = self._net_by_name[net].code
+            via = Via(-1 - len(more.vias), code, (x, y), drill, "through", on[0],
+                      on[-1], list(on), {l: size for l in on}, net)
+            more.vias.append(via)
+            more._vias_by_net.setdefault(code, []).append(via)
+        return more
+
+    def cropped(self, region) -> "Board":
+        """One board of a panel: everything inside `(x0, y0, x1, y1)`, as a board.
+
+        A part belongs to the board its pads are on, by the centre of their
+        box, and brings all its pads. Tracks and vias are kept by their middle;
+        pours and the outline are cut. The net list is kept whole, so a net
+        that runs on to the next board keeps its name and simply has less on it.
+        """
+        x0, y0, x1, y1 = region
+        frame = shapely.box(x0, y0, x1, y1)
+
+        def inside(point):
+            return x0 <= point[0] <= x1 and y0 <= point[1] <= y1
+
+        def cut(polygons):
+            out = []
+            for shape in _polys_from_json(polygons):
+                kept = shape.intersection(frame)
+                out += [{"outer": [list(c) for c in p.exterior.coords],
+                         "holes": [[list(c) for c in h.coords]
+                                   for h in p.interiors]}
+                        for p in getattr(kept, "geoms", [kept])
+                        if p.geom_type == "Polygon" and not p.is_empty]
+            return out
+
+        def middle(part):
+            pads = part["pads"]
+            if not pads:
+                return part["pos"]
+            xs, ys = [p["pos"][0] for p in pads], [p["pos"][1] for p in pads]
+            return (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+
+        data = dict(self._data)
+        parts = [f for f in data["footprints"] if inside(middle(f))]
+        zones = []
+        for zone in data["zones"]:
+            outline = cut(zone["outline"])
+            if outline:
+                fills = {layer: cut(f) for layer, f in zone["fills"].items()}
+                zones.append({**zone, "outline": outline,
+                              "fills": {l: f for l, f in fills.items() if f}})
+        pads_by_net: dict[str, list] = {}
+        for part in parts:
+            for pad in part["pads"]:
+                if pad["net"]:
+                    pads_by_net.setdefault(str(pad["net"]), []).append(
+                        f"{part['ref']}.{pad['number']}")
+        outline = {**data["board"]["outline"], "polygons": cut(
+            data["board"]["outline"].get("polygons", []))}
+        if not outline["polygons"]:
+            raise BoardError(f"the region {tuple(region)} holds no part of "
+                             f"this board; it spans "
+                             f"{tuple(round(v, 1) for v in self.outline.bounds)}")
+        data.update(
+            region=tuple(region), footprints=parts, zones=zones,
+            board={**data["board"], "outline": outline},
+            tracks=[t for t in data["tracks"] if inside(
+                ((t["start"][0] + t["end"][0]) / 2,
+                 (t["start"][1] + t["end"][1]) / 2))],
+            vias=[v for v in data["vias"] if inside(v["pos"])],
+            # KiCad counted these over the whole file, and there is no way to
+            # say which of them are in here, so they are not carried over.
+            connectivity={"pads_by_net": pads_by_net},
+            kicad_measurements={})
+        return Board(data, self.source_path)
 
     def bind_stackup(self, stackup: Stackup) -> None:
         """Attach a validated stackup. Physics queries require this."""

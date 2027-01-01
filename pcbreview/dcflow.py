@@ -127,6 +127,14 @@ class FlowError(Exception):
     """Raised when a path cannot be solved — and the message says which part."""
 
 
+class NotJoined(FlowError):
+    """Some sinks are not joined to the source by copper. `terminals` names them."""
+
+    def __init__(self, message: str, terminals: list[str]):
+        super().__init__(message)
+        self.terminals = terminals
+
+
 # ---------------------------------------------------------------------------
 # What the solver sees
 # ---------------------------------------------------------------------------
@@ -212,6 +220,13 @@ class FlowSolution:
     barrel_loss: list[tuple[float, float, str, str, float]]
     islands_dropped: int = 0
     notes: list[str] = field(default_factory=list)
+    #: amps through each cell along x and along y, with their sign — for the
+    #: field the current makes (`strayfield`), where direction is everything
+    layer_flow_a: dict[str, tuple[np.ndarray, np.ndarray]] = field(
+        default_factory=dict)
+    #: (x, y, upper layer, lower layer, amps going down)
+    barrel_flow: list[tuple[float, float, str, str, float]] = field(
+        default_factory=list)
 
     @property
     def resistance_ohm(self) -> float | None:
@@ -363,16 +378,18 @@ class _UnionFind:
             self.parent[max(a, b)] = min(a, b)
 
 
-def _pitch(conductor: Conductor, cell_mm: float) -> float:
+def _pitch(conductor: Conductor, cell_mm: float,
+           max_cells: int | None = None) -> float:
+    budget = max_cells or MAX_CELLS
     area = sum(g.area for g in conductor.copper.values())
-    if area / (cell_mm * cell_mm) <= MAX_CELLS:
+    if area / (cell_mm * cell_mm) <= budget:
         return cell_mm
-    return math.ceil(math.sqrt(area / MAX_CELLS) * 100) / 100.0
+    return math.ceil(math.sqrt(area / budget) * 100) / 100.0
 
 
 def solve(conductor: Conductor, source: Terminal,
           sinks: list[tuple[Terminal, float]], cell_mm: float = CELL_MM,
-          temperature_c=None) -> FlowSolution:
+          temperature_c=None, max_cells: int | None = None) -> FlowSolution:
     """Inject the sinks' total at `source`; draw each sink's current out.
 
     ``temperature_c``, if given, is called as ``temperature_c(layer, xs, ys)``
@@ -393,11 +410,12 @@ def solve(conductor: Conductor, source: Terminal,
     layers = [l for l in conductor.layers if l in conductor.copper]
     if not layers:
         raise FlowError(f"{conductor.net} has no copper")
-    h = _pitch(conductor, cell_mm)
+    h = _pitch(conductor, cell_mm, max_cells)
     notes = []
     if h != cell_mm:
         notes.append(f"grid coarsened to {h:.2f} mm: {conductor.net} has "
-                     f"more copper than {MAX_CELLS:,} cells at {cell_mm} mm")
+                     f"more copper than {max_cells or MAX_CELLS:,} cells at "
+                     f"{cell_mm} mm")
 
     x0, y0, x1, y1 = unary_union([conductor.copper[l] for l in layers]).bounds
     x0 -= h; y0 -= h; x1 += h; y1 += h
@@ -552,8 +570,8 @@ def solve(conductor: Conductor, source: Terminal,
     apart = [t.name for t, _ in sinks
              if not keep[root_node[group_root[terminal_group[t.name]]]]]
     if apart:
-        raise FlowError(f"{conductor.net}: {', '.join(apart)} not joined to "
-                        f"{source.name} by copper or vias")
+        raise NotJoined(f"{conductor.net}: {', '.join(apart)} not joined to "
+                        f"{source.name} by copper or vias", apart)
     islands = int(len(np.unique(component)) - 1)
 
     total = float(sum(a for _, a in sinks))
@@ -566,7 +584,12 @@ def solve(conductor: Conductor, source: Terminal,
     Ks = K[solve_nodes][:, solve_nodes].tocsc()
     V = np.full(n_nodes, np.nan)
     V[ref_node] = 0.0
-    V[solve_nodes] = spla.spsolve(Ks, rhs[solve_nodes])
+    # Symmetric and positive definite, so it needs no pivoting. All three words
+    # go together: this ordering with SuperLU's usual pivoting took minutes on a
+    # pour of a million cells, and with them it beats the default, 2.9 s to 4.5.
+    V[solve_nodes] = spla.splu(
+        Ks, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0,
+        options=dict(SymmetricMode=True)).solve(rhs[solve_nodes])
     V_cell = V[node_of_cell]
 
     # losses and sheet current per layer
@@ -583,12 +606,14 @@ def solve(conductor: Conductor, source: Terminal,
         horizontal = not horizontal
     loss = float(loss_cell.sum())
 
-    barrel_currents, barrel_loss = [], []
+    barrel_currents, barrel_loss, barrel_flow = [], [], []
     per_barrel: dict[int, list] = {}
     for k, upper, lower, a, b, g in segments:
         dv = 0.0 if (np.isnan(V[a]) or np.isnan(V[b])) else V[a] - V[b]
         per_barrel.setdefault(k, []).append((abs(g * dv), g * dv * dv, upper, lower))
         loss += g * dv * dv
+        barrel = conductor.barrels[k]
+        barrel_flow.append((barrel.x, barrel.y, upper, lower, float(g * dv)))
     for k, segs in per_barrel.items():
         barrel = conductor.barrels[k]
         top = max(segs, key=lambda s: s[0])
@@ -601,7 +626,7 @@ def solve(conductor: Conductor, source: Terminal,
                 barrel_loss.append((barrel.x, barrel.y, s[2], s[3], s[1]))
     barrel_currents.sort(key=lambda b: -b.current_a)
 
-    layer_loss, layer_sheet, layer_mask = {}, {}, {}
+    layer_loss, layer_sheet, layer_mask, layer_flow = {}, {}, {}, {}
     window = max(1, int(round(HOTSPOT_WINDOW_MM / h)))
     candidates = []
     contact = label >= 0
@@ -611,6 +636,9 @@ def solve(conductor: Conductor, source: Terminal,
         sheet = np.zeros(m.shape)
         sheet[m] = np.hypot(ix[idx[m]], iy[idx[m]]) / h      # A per mm
         layer_loss[layer] = grid_loss
+        along = (np.zeros(m.shape), np.zeros(m.shape))
+        along[0][m], along[1][m] = ix[idx[m]], iy[idx[m]]
+        layer_flow[layer] = along
         layer_sheet[layer] = sheet
         layer_mask[layer] = m
         # density over free copper only: inside a terminal or a via land the
@@ -634,7 +662,8 @@ def solve(conductor: Conductor, source: Terminal,
         barrels=barrel_currents, hotspots=hotspots, origin=(x0, y0),
         shape=(ny, nx), layer_loss_w=layer_loss,
         layer_sheet_a_per_mm=layer_sheet, layer_mask=layer_mask,
-        barrel_loss=barrel_loss, islands_dropped=islands, notes=notes)
+        barrel_loss=barrel_loss, islands_dropped=islands, notes=notes,
+        layer_flow_a=layer_flow, barrel_flow=barrel_flow)
 
 
 def _rank_hotspots(candidates, xs, ys, h) -> list[Hotspot]:
@@ -663,14 +692,14 @@ def _rank_hotspots(candidates, xs, ys, h) -> list[Hotspot]:
 def solve_path(board, net: str, source_pads: list[str],
                sinks: list[tuple[list[str], float]], cell_mm: float = CELL_MM,
                plating_um: float = current.VIA_PLATING_UM,
-               temperature_c=None) -> FlowSolution:
+               temperature_c=None, max_cells: int | None = None) -> FlowSolution:
     """`solve` for a board net, terminals named by pad designators."""
     conductor = conductor_for(board, net, plating_um)
     source = terminal_for(board, net, "source", source_pads)
     terminals = [(terminal_for(board, net, f"sink{k + 1}", pads), amps)
                  for k, (pads, amps) in enumerate(sinks)]
     return solve(conductor, source, terminals, cell_mm=cell_mm,
-                 temperature_c=temperature_c)
+                 temperature_c=temperature_c, max_cells=max_cells)
 
 
 def barrel_rating_a(drill_mm: float, rise_c: float,

@@ -25,6 +25,11 @@ pytest>=7.0           # tests only
 #   python3 -m pip install pdfplumber
 #
 # pdfplumber>=0.11
+#
+# OPTIONAL: `pcbreview.pinassign` draws its picture with this, and nothing else
+# uses it.
+#
+#   python3 -m pip install pillow
 
 # Removed 2026-08-10, both verified unused by grep over the whole tree:
 #

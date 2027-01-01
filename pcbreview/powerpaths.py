@@ -47,7 +47,7 @@ current" would read as a checked path.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -127,6 +127,17 @@ class PowerPathManifest:
     mounts: dict[str, float] = field(default_factory=dict)
     plating_um: float | None = None
     source_path: Path | None = None
+
+    def without(self, names) -> "PowerPathManifest":
+        """The manifest with these paths, and every mention of them, left out."""
+        gone = set(names)
+        scenarios = []
+        for scenario in self.scenarios:
+            kept = {n: k for n, k in scenario.paths.items() if n not in gone}
+            if kept or not scenario.paths:
+                scenarios.append(replace(scenario, paths=kept))
+        return replace(self, paths=[p for p in self.paths if p.name not in gone],
+                       scenarios=scenarios)
 
     def path(self, name: str) -> PowerPath:
         for p in self.paths:

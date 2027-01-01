@@ -137,7 +137,9 @@ def test_a_full_review_runs_both_entry_points(boards, name):
     assert result.report.schematic_reviewed
     assert result.schematic is not None
     assert sum(1 for c in result.layout.checks if c.ran) >= 17
-    assert len(result.schematic.checks) == 8
+    from pcbreview.schematic_audit import CHECKS, INTENT_CHECKS
+
+    assert len(result.schematic.checks) == len(CHECKS) + len(INTENT_CHECKS)
 
 
 @pytest.mark.slow

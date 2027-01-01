@@ -17,6 +17,7 @@ Usage (from the analysis side, via run_extract()):
 """
 
 import json
+import math
 import os
 import re
 import sys
@@ -24,7 +25,11 @@ import time
 
 import pcbnew
 
-SCHEMA_VERSION = 2
+#: 3 adds, per pad, the symbol's pin function and type and the mask and paste
+#: openings; per footprint, the courtyard, the body outline and any stated
+#: height; per rule area, what it forbids. Every one is read with a default on
+#: the analysis side, so an older extraction still loads.
+SCHEMA_VERSION = 3
 
 # KiCad stores internal units in nanometres.
 NM_PER_MM = 1e6
@@ -189,6 +194,123 @@ def _pad_polygon(pad, layer_id):
         return []
 
 
+#: Copper side -> the layers that carry the same side's mask, paste, courtyard
+#: and body drawing. Built from ids, because layer *names* are the user's.
+SIDES = {
+    pcbnew.F_Cu: dict(mask=pcbnew.F_Mask, paste=pcbnew.F_Paste,
+                      courtyard=pcbnew.F_CrtYd, fab=pcbnew.F_Fab),
+    pcbnew.B_Cu: dict(mask=pcbnew.B_Mask, paste=pcbnew.B_Paste,
+                      courtyard=pcbnew.B_CrtYd, fab=pcbnew.B_Fab),
+}
+
+#: Names a footprint field that states a height goes by. KiCad has no height
+#: of its own, so this is the only place one can be written on the board.
+_HEIGHT_FIELD = re.compile(r"^(max(imum)?[ _-]*)?height([ _-]*(max(imum)?|mm))*$",
+                           re.IGNORECASE)
+_HEIGHT_VALUE = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(mm)?\s*$", re.IGNORECASE)
+
+
+def _opening(pad, layer_id, margin):
+    """A pad's finished mask or paste opening, or [] if it has none there.
+
+    Grown from KiCad's own effective polygon by the margin KiCad resolved for
+    that layer, so a footprint, a pad and the board setup all count.
+    """
+    if not pad.IsOnLayer(layer_id):
+        return []
+    poly = pcbnew.SHAPE_POLY_SET()
+    try:
+        pad.TransformShapeToPolygon(poly, layer_id, margin, 5000,
+                                    pcbnew.ERROR_INSIDE)
+    except Exception:
+        return []
+    return poly_set_to_json(poly)
+
+
+def _openings(pad):
+    """{"mask": {side: polygons}, "paste": {side: polygons}}, empties left out."""
+    out = {"mask": {}, "paste": {}}
+    for copper_id, layers in SIDES.items():
+        side = "front" if copper_id == pcbnew.F_Cu else "back"
+        try:
+            mask = pad.GetSolderMaskExpansion(layers["mask"])
+            paste = pad.GetSolderPasteMargin(layers["paste"]).x
+        except Exception:
+            continue
+        for kind, margin in (("mask", mask), ("paste", paste)):
+            polygons = _opening(pad, layers[kind], margin)
+            if polygons:
+                out[kind][side] = polygons
+    return out
+
+
+def _courtyard(fp):
+    """The courtyard on the footprint's own side, as KiCad resolves it."""
+    side = SIDES.get(fp.GetLayer())
+    if side is None:
+        return []
+    try:
+        return poly_set_to_json(fp.GetCourtyard(side["courtyard"]))
+    except Exception:
+        return []
+
+
+def _body(fp):
+    """Every point of the footprint's fabrication-layer drawing, as one box.
+
+    The box is taken in the footprint's own frame and turned back, so a part
+    at 45 degrees gets a tight body rather than the square around it. Text is
+    left out: it is not the part. A footprint with no such drawing gives [].
+    """
+    side = SIDES.get(fp.GetLayer())
+    if side is None:
+        return []
+    points = []
+    centre = fp.GetPosition()
+    angle = math.radians(fp.GetOrientationDegrees())
+    cos, sin = math.cos(angle), math.sin(angle)
+    for item in fp.GraphicalItems():
+        if item.GetLayer() != side["fab"] or item.GetClass() != "PCB_SHAPE":
+            continue
+        poly = pcbnew.SHAPE_POLY_SET()
+        try:
+            item.TransformShapeToPolygon(poly, side["fab"], 0, 5000,
+                                         pcbnew.ERROR_INSIDE)
+        except Exception:
+            continue
+        for i in range(poly.OutlineCount()):
+            line = poly.Outline(i)
+            for k in range(line.PointCount()):
+                dx = line.CPoint(k).x - centre.x
+                dy = line.CPoint(k).y - centre.y
+                # KiCad turns counter-clockwise with y pointing down; this is
+                # that turn undone, into the footprint's own frame.
+                points.append((dx * cos - dy * sin, dx * sin + dy * cos))
+    if not points:
+        return []
+    x0, x1 = min(p[0] for p in points), max(p[0] for p in points)
+    y0, y1 = min(p[1] for p in points), max(p[1] for p in points)
+    if x1 <= x0 or y1 <= y0:
+        return []
+    corners = [[mm(centre.x + x * cos + y * sin), mm(centre.y - x * sin + y * cos)]
+               for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+    return [{"outer": corners, "holes": []}]
+
+
+def _height_mm(fp):
+    """A height somebody wrote in a footprint field, or None."""
+    try:
+        fields = fp.GetFieldsText()
+    except Exception:
+        return None
+    for name, value in dict(fields).items():
+        if _HEIGHT_FIELD.match(str(name).strip()):
+            found = _HEIGHT_VALUE.match(str(value))
+            if found:
+                return float(found.group(1))
+    return None
+
+
 def extract_footprints(board):
     footprints = []
     for fp in board.GetFootprints():
@@ -210,6 +332,9 @@ def extract_footprints(board):
                 "layers": layers,
                 "copper_layers": [board.GetLayerName(l) for l in copper],
                 "polygon": _pad_polygon(pad, copper[0]) if copper else [],
+                "pin_function": pad.GetPinFunction(),
+                "pin_type": pad.GetPinType(),
+                "openings": _openings(pad),
             })
 
         footprints.append({
@@ -219,9 +344,30 @@ def extract_footprints(board):
             "pos": pt(fp.GetPosition()),
             "orientation_deg": fp.GetOrientationDegrees(),
             "layer": board.GetLayerName(fp.GetLayer()),
+            "courtyard": _courtyard(fp),
+            "body": _body(fp),
+            "height_mm": _height_mm(fp),
             "pads": pads,
         })
     return footprints
+
+
+def _forbids(zone):
+    """What a rule area forbids, in the words of KiCad's own dialog."""
+    if not zone.GetIsRuleArea():
+        return []
+    out = []
+    for word, getter in (("tracks", "GetDoNotAllowTracks"),
+                         ("vias", "GetDoNotAllowVias"),
+                         ("pads", "GetDoNotAllowPads"),
+                         ("pours", "GetDoNotAllowZoneFills"),
+                         ("footprints", "GetDoNotAllowFootprints")):
+        try:
+            if getattr(zone, getter)():
+                out.append(word)
+        except AttributeError:
+            pass
+    return out
 
 
 def extract_zones(board):
@@ -241,6 +387,7 @@ def extract_zones(board):
             "net_name": zone.GetNetname(),
             "name": zone.GetZoneName(),
             "is_rule_area": bool(zone.GetIsRuleArea()),
+            "forbids": _forbids(zone),
             "priority": int(zone.GetAssignedPriority()),
             "min_thickness_mm": mm(zone.GetMinThickness()),
             "layers": layers,

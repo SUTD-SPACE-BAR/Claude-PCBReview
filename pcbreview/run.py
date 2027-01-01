@@ -68,6 +68,16 @@ replaces the three-pass flow: there is no triage left to do by hand.
                     the power-path maps when paths are declared
   --no-pictures     draw none. The review is otherwise identical
 
+  --region x0,y0,x1,y1
+                    review ONE board of a panel: only the copper, the parts and
+                    KiCad's messages in this box, in board millimetres. The
+                    schematic review still covers the whole schematic
+
+  --against OLD     first say what changed since OLD — a .kicad_pcb, a project
+                    folder, or a git revision such as HEAD — and whether it
+                    broke anything: copper, ground, only the NEW KiCad
+                    messages, findings new/worse/better/gone, and before/after
+                    pictures. `python -m pcbreview.against` is that block alone
   --refill         refill zones with kicad-cli on a temp copy first. OFF by
                     default: it moves the geometry ~0.21% and re-keys the
                     extraction cache, so a comparison with an earlier run shows
@@ -215,14 +225,16 @@ def main(argv: list[str]) -> int:
         return 0 if ("--help" in argv or "-h" in argv) else 2
 
     options: dict[str, str | None] = {"markdown": None, "json": None,
-                                      "pictures": None}
+                                      "pictures": None, "against": None,
+                                      "region": None}
     positional: list[str] = []
     index = 1
     while index < len(argv):
         argument = argv[index]
-        if argument in ("--markdown", "--json", "--pictures"):
+        if argument in ("--markdown", "--json", "--pictures", "--against",
+                        "--region"):
             if index + 1 >= len(argv):
-                sys.stderr.write(f"{argument} needs a path\n")
+                sys.stderr.write(f"{argument} needs a value\n")
                 return 2
             options[argument.lstrip("-")] = argv[index + 1]
             index += 2
@@ -250,7 +262,11 @@ def main(argv: list[str]) -> int:
 
     try:
         project = pipeline.discover(positional[0])
-    except pipeline.PipelineError as exc:
+        region = None
+        if options["region"]:
+            from pcbreview.probe import parse_box
+            region = parse_box(options["region"])
+    except (pipeline.PipelineError, ValueError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 2
 
@@ -285,7 +301,7 @@ def main(argv: list[str]) -> int:
         # geometry, so the highlight is the copper the finding was about.
         result = pipeline.review(
             project, refill="--refill" in argv,
-            keep_board="--facts" in argv or draw_pictures,
+            keep_board="--facts" in argv or draw_pictures, region=region,
             solve_store=store if store is not None else False)
     except pipeline.PipelineError as exc:
         # Gate 1 and its neighbours refusing is a *correct* outcome and the
@@ -294,6 +310,23 @@ def main(argv: list[str]) -> int:
         if store is not None:
             store.close()
         return 1
+
+    if options["against"] and not questions_only and options["json"] != "-":
+        from pcbreview import against as against_module
+
+        # Before the review, because it is the question somebody editing a
+        # board came with, and the review below is several hundred lines.
+        folder = Path(options["pictures"]) / "against" if options["pictures"] else None
+        try:
+            print(against_module.text(against_module.compare(
+                project, options["against"], result=result, region=region,
+                draw=draw_pictures, pictures_dir=folder,
+                solve_store=store if store is not None else False)))
+        except against_module.AgainstError as exc:
+            sys.stderr.write(f"--against: {exc}\n")
+            if store is not None:
+                store.close()
+            return 2
 
     if questions_only:
         print(questions(result))

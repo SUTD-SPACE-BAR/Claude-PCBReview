@@ -58,11 +58,14 @@ boards it correctly finds nothing and says that it saw nothing.
 
 from __future__ import annotations
 
+import functools
 import re
 import time
 from pathlib import Path
 
+from pcbreview import circuits
 from pcbreview import intent as intent_module
+from pcbreview import voltages
 from pcbreview.findings import (AuditError, AuditReport, CheckResult, Finding,
                                 _severity)
 from pcbreview.schematic import Schematic, netlist
@@ -703,11 +706,20 @@ CHECKS = {
     "decoupling": check_decoupling,
     "dnp_dependency": check_dnp_dependencies,
     "field_hygiene": check_field_hygiene,
+    "raised_ground": circuits.check_raised_ground,
+}
+
+#: Checks that also need the user's own word: which supplies switch off, and
+#: what they sit at. They run without it, on what the names say, and say so.
+INTENT_CHECKS = {
+    "component_voltage": voltages.check,
+    "supply_off": circuits.check_supply_off,
+    "gate_follower": circuits.check_gate_follower,
 }
 
 
-def audit_schematic(schematic: Schematic, skip: tuple[str, ...] = ()
-                    ) -> AuditReport:
+def audit_schematic(schematic: Schematic, skip: tuple[str, ...] = (),
+                    net_intent=None) -> AuditReport:
     """Review a netlist on its own, with no board and no stackup.
 
     Deliberately *not* a flag on `audit.audit()`. That function refuses without
@@ -723,7 +735,10 @@ def audit_schematic(schematic: Schematic, skip: tuple[str, ...] = ()
     findings: list[Finding] = []
     checks: list[CheckResult] = []
 
-    for name, function in CHECKS.items():
+    everything = {**CHECKS, **{
+        name: functools.partial(function, net_intent=net_intent)
+        for name, function in INTENT_CHECKS.items()}}
+    for name, function in everything.items():
         if name in skip:
             checks.append(CheckResult(name, ran=False,
                                       skipped_because="skipped by the caller"))
@@ -785,7 +800,7 @@ def audit_schematic_file(path: str | Path, **kwargs) -> AuditReport:
 USAGE = """\
 usage: python -m pcbreview.schematic_audit <top.kicad_sch> [--report]
 
-  (no flag)   run the eight schematic checks and print the ranked findings.
+  (no flag)   run the schematic checks and print the ranked findings.
               **This is the invocation that reviews the schematic.**
   --report    print a DESCRIPTIVE dump instead — summary, designator table,
               sheet tree, net table, BOM. It contains NO findings, and a

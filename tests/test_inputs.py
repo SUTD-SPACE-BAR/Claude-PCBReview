@@ -54,6 +54,8 @@ def test_the_yaml_manifests_are_told_apart_by_their_top_level_key():
     assert inputs._YAML_SIGNATURES == {"layers": "stackup",
                                        "parts": "thermal",
                                        "nets": "netintent",
+                                       "limits": "netintent",
+                                       "pairs": "netintent",
                                        "paths": "powerpaths"}
 
 
@@ -163,3 +165,9 @@ def test_two_stackups_that_agree_on_the_physics_are_not_a_conflict(tmp_path):
     chosen, notes = inputs.resolve_stackup(board, same)
     assert Path(chosen) == same
     assert any("identical" in note for note in notes)
+
+
+def test_a_pin_plan_kept_in_the_project_is_not_a_second_stackup(tmp_path):
+    plan = _write(tmp_path, "config.yaml",
+                  "layers: [F.Cu]\nchip: {ref: U1}\nsignals: {}\n")
+    assert inputs.classify(plan) == "unknown"

@@ -43,6 +43,7 @@ is not deterministic.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import statistics
 import time
@@ -51,11 +52,12 @@ from pathlib import Path
 
 from pcbreview import (ampacity as ampacity_module,
                        coupling as coupling_module, crosstalk as crosstalk_module,
+                       blocks as blocks_module,
                        bom as bom_module, current as current_module, drc,
                        heatsink as heatsink_module, intent as intent_module,
-                       netclass as netclass_module,
+                       noise as noise_module, netclass as netclass_module,
                        review as review_module,
-                       panel, parity as parity_module,
+                       panel, parity as parity_module, pinfacts,
                        powerpaths as powerpaths_module,
                        physics, placement as placement_module,
                        reference as reference_module, routed, solvepool,
@@ -206,7 +208,9 @@ def _impedance_geometry(board: Board, result):
 
 def check_impedance(board: Board, ground_nets: set[str],
                     pairs: list[tuple[str, str]],
-                    examined: list[str] | None = None) -> list[Finding]:
+                    examined: list[str] | None = None,
+                    power=(), skipped: list[str] | None = None
+                    ) -> list[Finding]:
     """Impedance as routed, against the cross-section that was intended.
 
     Only nets a fab target was meant for are audited, which is the one piece of
@@ -216,9 +220,14 @@ def check_impedance(board: Board, ground_nets: set[str],
     `examined` collects every net a target actually matched, so the coverage
     line can say `0 net(s) examined` rather than only how many targets were
     loaded — a distinction that read as a pass on an outside board (§48.3).
+
+    `power` nets are left out and collected in `skipped`: ground and 3.3 V
+    were each reported as a major impedance fault, for being routed at the
+    width a target happens to have.
     """
     findings: list[Finding] = []
-    for result in routed.audit_against_targets(board, ground_nets, pairs=pairs):
+    for result in routed.audit_against_targets(board, ground_nets, pairs=pairs,
+                                               skip=power, skipped=skipped):
         if examined is not None:
             examined.append(result.net)
         if result.deviation is None or not result.segments:
@@ -268,9 +277,26 @@ def check_impedance(board: Board, ground_nets: set[str],
 
 
 def check_return_path(resolver: reference_module.ReferenceResolver,
-                      nets: list[str]) -> list[Finding]:
-    """Return-current continuity, and the detour where it is broken."""
+                      nets: list[str], power=None, returns=None,
+                      shunted=frozenset()) -> list[Finding]:
+    """Return-current continuity, and the detour where it is broken.
+
+    `power` is `{net: why}` for nets that carry power. A motor output crosses
+    whatever planes it likes, and its return is its own ground wire, so its
+    reference changes are listed together in one line instead of ranked.
+
+    `returns` is `pinfacts.gate_returns`: for a gate drive, the net its current
+    really goes back to. Copper of that net is the right reference and not
+    "another power plane".
+
+    `shunted` is `pinfacts.shunted_grounds`: a bridge's own ground above its
+    current shunt. It is ground to within millivolts, so it is no split; which
+    signals run over one is listed once.
+    """
+    over_shunted: dict[str, tuple[float, str]] = {}
     findings: list[Finding] = []
+    power, returns = power or {}, returns or {}
+    set_apart: list[tuple[str, float, list[str]]] = []
     for name in nets:
         result = resolver.analyse_net(name)
         if result.total_length_mm <= 0:
@@ -315,10 +341,18 @@ def check_return_path(resolver: reference_module.ReferenceResolver,
         # A signal whose reference changes net partway along has a return
         # current that must cross between two planes somewhere.
         grounds = {n for n in result.reference_nets if n in resolver.ground_nets}
-        others = {n for n in result.reference_nets if n not in resolver.ground_nets}
+        others = {n for n in result.reference_nets
+                  if n not in resolver.ground_nets
+                  and n not in returns.get(name, {})}
+        for net in others & set(shunted):
+            over_shunted[name] = (result.reference_nets[net], net)
+        others -= set(shunted)
         if grounds and others:
             off_ground = sum(v for k, v in result.reference_nets.items()
                              if k in others)
+            if name in power:
+                set_apart.append((name, off_ground, sorted(others)))
+                continue
             severity, score = _severity(
                 off_ground / result.total_length_mm, 0.10, 0.40)
             # The stretches sitting over the *power* plane rather than ground.
@@ -350,6 +384,35 @@ def check_return_path(resolver: reference_module.ReferenceResolver,
                        "by routed length"),
                 intent_needed=("whether these planes are decoupled to each "
                                "other where the crossing happens")))
+    if set_apart:
+        findings.append(Finding(
+            check="reference_split", severity="info", score=0.0,
+            title=(f"{len(set_apart)} power net(s) cross between references — "
+                   f"not ranked, because they are not signals"),
+            nets=[name for name, *_ in set_apart],
+            detail=[f"{name}: {mm:.1f} mm over {', '.join(over)} "
+                    f"({power[name]})" for name, mm, over in set_apart],
+            measurement={"power_nets": {n: round(mm, 2)
+                                        for n, mm, _ in set_apart}},
+            basis=("the same per-segment reference as for a signal; set apart "
+                   "for what the net carries, not for what was measured"),
+            intent_needed=("whether any of these is really a signal — declare "
+                           "it `protocol` and it is ranked like one")))
+    if over_shunted:
+        findings.append(Finding(
+            check="reference_split", severity="info", score=0.0,
+            title=(f"{len(over_shunted)} net(s) run over a ground that sits above "
+                   f"a current shunt — not ranked, because the shunt joins it "
+                   f"to ground"),
+            nets=sorted(over_shunted),
+            detail=[f"{name}: {mm:.1f} mm over {net}"
+                    for name, (mm, net) in sorted(over_shunted.items())],
+            measurement={"over_shunted_ground": {
+                name: round(mm, 2) for name, (mm, _) in over_shunted.items()}},
+            basis=("a resistor of 1 ohm or less between that net and ground, by "
+                   "its value"),
+            intent_needed=("whether that ground bounces with the load's current "
+                           "more than these signals can stand")))
     return findings
 
 
@@ -388,9 +451,14 @@ def _copper_on_layer(board, net_name: str, layer: str) -> list:
 
 
 def check_layer_transitions(resolver: reference_module.ReferenceResolver,
-                            nets: list[str], rise_time_ps: float
-                            ) -> list[Finding]:
+                            nets: list[str], rise_time_ps: float,
+                            returns=None, shunted=frozenset()) -> list[Finding]:
     """Vias where the reference changes, and whether the return can follow.
+
+    `returns` is `pinfacts.gate_returns`. A high-side gate track that moves over
+    its own switch-node pour has moved **onto** its return and not off it; that
+    is listed as correct, with the pins that say so, rather than ranked as a
+    reference change with no capacitor near it.
 
     The threshold is not a chosen millimetre count. A discontinuity stops being
     electrically small at about a twentieth of the knee wavelength, so it comes
@@ -411,6 +479,8 @@ def check_layer_transitions(resolver: reference_module.ReferenceResolver,
     #: the via, per-via findings were literally identical: `/VIN` produced eight
     #: rows with the same title and the same 11.58.
     stranded_vias: dict = {}
+    #: (gate net, its own return) -> the vias that move it on or off that pour
+    on_return: dict = {}
     for name in nets:
         for transition in reference_module.find_transitions(resolver, name):
             if not transition.reference_changed:
@@ -420,6 +490,15 @@ def check_layer_transitions(resolver: reference_module.ReferenceResolver,
                       if transition.from_reference else None)
             target = (transition.to_reference.net_name
                       if transition.to_reference else None)
+            own = (returns or {}).get(name, {})
+            # Ground above a shunt to ground, or back: the shunt is the bridge.
+            if {source, target} & set(shunted) and {source, target} <= (
+                    set(shunted) | set(resolver.ground_nets)):
+                continue
+            if kind != "unreferenced" and (source in own or target in own):
+                back = target if target in own else source
+                on_return.setdefault((name, back), []).append(transition)
+                continue
 
             if kind == "unreferenced":
                 # No plane resolves on one side, so there is nothing for the
@@ -537,11 +616,31 @@ def check_layer_transitions(resolver: reference_module.ReferenceResolver,
                    "routed length where no plane resolves, against the same "
                    "knee-wavelength limit as the stitch distance"),
             intent_needed="this net's edge rate"))
+
+    for (name, back), transitions in on_return.items():
+        findings.append(Finding(
+            check="layer_transition", severity="info", score=0.0,
+            title=(f"{name} — runs over {back} for part of its way, which is "
+                   f"its own return"),
+            nets=[name], location=transitions[0].via.pos,
+            layers=sorted({layer for t in transitions
+                           for layer in (t.from_layer, t.to_layer)}),
+            detail=[(returns or {})[name][back],
+                    f"{len(transitions)} via(s) move it on or off that pour, "
+                    f"and none of them is a fault: the current that charges "
+                    f"the gate comes back out of {back}",
+                    "the part of it that is NOT over that pour is the part "
+                    "with the longer loop"],
+            measurement={"kind": "own_return", "return_net": back,
+                         "vias": [t.via.id for t in transitions]},
+            basis=("the driver's or the transistor's own pins, by name: a gate "
+                   "is a capacitor to its source")))
     return findings
 
 
 def check_differential_pairs(board: Board, schematic: Schematic | None,
-                             found: list[str] | None = None) -> list[Finding]:
+                             found: list[str] | None = None,
+                             declared=()) -> list[Finding]:
     """How well each pair the design says exists was actually routed.
 
     `found` collects every pair detected, so the coverage line can carry a
@@ -549,8 +648,11 @@ def check_differential_pairs(board: Board, schematic: Schematic | None,
     a pass when it means no pair was detected at all (§48.3).
     """
     findings: list[Finding] = []
-    for pair in coupling_module.find_differential_pairs(board,
-                                                        schematic=schematic):
+    not_pairs: list = []
+    known = {n.name for n in board.nets.values()}
+    for pair in coupling_module.find_differential_pairs(
+            board, schematic=schematic, not_pairs=not_pairs,
+            declared=[p for p in declared if set(p) <= known]):
         name = f"{pair.positive} / {pair.negative}"
         if found is not None:
             found.append(name)
@@ -611,9 +713,7 @@ def check_differential_pairs(board: Board, schematic: Schematic | None,
                  "close enough to be a pair anywhere"),
                 f"believed to be a pair from: {evidence}",
                 (f"held below major: only one device names these as a pair "
-                 f"(confidence {demoted:.2f}), and IN+/IN- on a single part is "
-                 f"as likely a sense pair as a transmission line"
-                 if demoted is not None else ""),
+                 f"(confidence {demoted:.2f})" if demoted is not None else ""),
             ],
             measurement=pair.summary(),
             confidence=pair.confidence or 0.6,
@@ -623,21 +723,96 @@ def check_differential_pairs(board: Board, schematic: Schematic | None,
             intent_needed=("the protocol's own skew budget and whether this "
                            "pair is impedance-controlled — USB full speed "
                            "tolerates far more than this, gigabit does not")))
+    if not_pairs:
+        findings.append(Finding(
+            check="differential_pair", severity="info", score=0.0,
+            title=(f"{len(not_pairs)} pair(s) of pins with matching names were "
+                   f"NOT judged as differential pairs"),
+            nets=sorted({n for p in not_pairs for n in (p.positive, p.negative)}),
+            detail=[f"{p.positive} / {p.negative}: {'; '.join(p.evidence[:2])}"
+                    for p in not_pairs]
+            + ["an amplifier's inputs, a high and a low gate, a charge pump: "
+               "matching endings, and not one line"],
+            measurement={"not_judged": [[p.positive, p.negative]
+                                        for p in not_pairs]},
+            basis=("a pair needs pins named as a line (D+/D-, CANH/CANL, "
+                   "TXP/TXN), or nets the designer named as a pair on pins "
+                   "that match"),
+            intent_needed=("whether any of these is a differential line — list "
+                           "it under `pairs:` in the net-intent manifest")))
     return findings
 
 
+#: What a receiver that does not terminate the line does to the figure. The
+#: solve matches both ends; an ordinary chip input is an open circuit, and the
+#: wave that arrives there doubles.
+OPEN_INPUT_FACTOR = 2.0
+
+
+def _crosstalk_severity(fraction: float, limit: float | None
+                        ) -> tuple[str, float]:
+    """Severity of a matched-line figure, against the user's limit if any.
+
+    The limit is on **what the chip sees**, because that is what a noise margin
+    is stated in, so the doubled figure is what is held against it. The ratio
+    of major to minor stays the one the built-in thresholds have.
+    """
+    if limit is None:
+        return _severity(fraction, CROSSTALK_MINOR, CROSSTALK_MAJOR)
+    return _severity(OPEN_INPUT_FACTOR * fraction, limit,
+                     limit * CROSSTALK_MAJOR / CROSSTALK_MINOR)
+
+
+def _both(fraction: float) -> str:
+    return (f"{fraction:.1%}, about {OPEN_INPUT_FACTOR * fraction:.1%} at a "
+            f"chip input")
+
+
 def check_crosstalk(board: Board, ground_nets: set[str], rail_nets: set[str],
-                    rise_time_ps: float, cache) -> list[Finding]:
-    """Coupling between nets, solved from the mutual C and L along each run."""
+                    rise_time_ps: float, cache, limit: float | None = None,
+                    surveyed: list | None = None) -> list[Finding]:
+    """Coupling between nets, solved from the mutual C and L along each run.
+
+    `limit` is the user's own, as a fraction of the neighbours' swing at a
+    chip's input. `surveyed` collects every net looked at. The first finding
+    states the worst value over all of them, against that limit: a list of
+    findings does not say how the board as a whole did.
+    """
     findings: list[Finding] = []
-    for victim in crosstalk_module.survey(
-            board, ground_nets, rail_nets=rail_nets, cache=cache,
-            rise_time_ps=rise_time_ps):
+    surveyed = surveyed if surveyed is not None else []
+    victims = crosstalk_module.survey(
+        board, ground_nets, rail_nets=rail_nets, cache=cache,
+        rise_time_ps=rise_time_ps, surveyed=surveyed)
+    if surveyed:
+        top = max(surveyed, key=lambda v: v.worst_fraction)
+        said = (f"your limit is {limit:.0%} there" if limit is not None else
+                "no limit is set")
+        findings.append(Finding(
+            check="crosstalk", severity="info", score=0.0,
+            title=(f"worst of {len(surveyed)} net(s): "
+                   f"{_both(top.worst_fraction)}; {said}"),
+            nets=[top.victim] if top.worst_fraction > 0 else [],
+            detail=[f"the worst is {top.victim}"] if top.worst_fraction else
+                   ["no net runs coupled to another for a millimetre"],
+            measurement={"nets_surveyed": len(surveyed),
+                         "worst_fraction": round(top.worst_fraction, 5),
+                         "at_chip_input": round(
+                             OPEN_INPUT_FACTOR * top.worst_fraction, 5),
+                         "limit": limit,
+                         "within_limit": (None if limit is None else
+                                          OPEN_INPUT_FACTOR * top.worst_fraction
+                                          < limit)},
+            basis=("the same solve as each finding below, over every signal "
+                   "net with a track"),
+            intent_needed=(None if limit is not None else
+                           "how much noise these inputs tolerate — `pcbreview."
+                           "facts <project> --limit crosstalk_pct=9` ranks "
+                           "against your number instead of the built-in 2%")))
+    for victim in victims:
         worst = victim.worst
         if worst is None:
             continue
-        severity, score = _severity(victim.worst_fraction, CROSSTALK_MINOR,
-                                    CROSSTALK_MAJOR)
+        severity, score = _crosstalk_severity(victim.worst_fraction, limit)
         rails = [c.aggressor for c in victim.aggressors if c.aggressor_is_rail]
 
         detail = [
@@ -660,8 +835,8 @@ def check_crosstalk(board: Board, ground_nets: set[str], rail_nets: set[str],
 
         findings.append(Finding(
             check="crosstalk", severity=severity, score=score,
-            title=(f"{victim.victim} — picks up {victim.worst_fraction:.1%} of "
-                   f"its neighbours' swing from {len(victim.aggressors)} "
+            title=(f"{victim.victim} — picks up {_both(victim.worst_fraction)}, "
+                   f"of its neighbours' swing from {len(victim.aggressors)} "
                    f"aggressor(s)"),
             nets=[victim.victim] + [c.aggressor for c in victim.aggressors],
             layers=worst.layers, detail=detail, measurement=victim.summary(),
@@ -679,7 +854,8 @@ def check_crosstalk(board: Board, ground_nets: set[str], rail_nets: set[str],
 
 
 def check_broadside(board: Board, ground_nets: set[str], rail_nets: set[str],
-                    rise_time_ps: float, cache) -> list[Finding]:
+                    rise_time_ps: float, cache,
+                    limit: float | None = None) -> list[Finding]:
     """Coupling between nets stacked on adjacent layers with no plane between.
 
     Separate from `check_crosstalk` because the two have different remedies and
@@ -695,8 +871,7 @@ def check_broadside(board: Board, ground_nets: set[str], rail_nets: set[str],
         worst = victim.worst
         if worst is None or not worst.sections:
             continue
-        severity, score = _severity(victim.worst_fraction, CROSSTALK_MINOR,
-                                    CROSSTALK_MAJOR)
+        severity, score = _crosstalk_severity(victim.worst_fraction, limit)
         section = worst.worst_section
         rails = [c.aggressor for c in victim.aggressors if c.aggressor_is_rail]
 
@@ -722,7 +897,8 @@ def check_broadside(board: Board, ground_nets: set[str], rail_nets: set[str],
             check="broadside", severity=severity, score=score,
             title=(f"{victim.victim} — runs stacked over "
                    f"{len(victim.aggressors)} net(s) on the layer beside it, "
-                   f"picking up {victim.worst_fraction:.1%} of their swing"),
+                   f"picking up {_both(victim.worst_fraction)}, of their "
+                   f"swing"),
             nets=[victim.victim] + [c.aggressor for c in victim.aggressors],
             layers=sorted({section.layer, section.aggressor_layer}),
             detail=detail, measurement=victim.summary(),
@@ -1098,7 +1274,8 @@ def check_stackup_mismatch(board: Board) -> list[Finding]:
                        "is wrong instead, so check which is which"))]
 
 
-def check_placement(board: Board, schematic: Schematic) -> list[Finding]:
+def check_placement(board: Board, schematic: Schematic,
+                    power_paths=()) -> list[Finding]:
     """Where parts sit relative to each other and to the planes.
 
     Needs a schematic — every check in `placement.py` keys on what a *part* is
@@ -1119,8 +1296,8 @@ def check_placement(board: Board, schematic: Schematic) -> list[Finding]:
     §32.C's rule — always print coverage before believing a zero — only works
     if the coverage reaches the reader.
     """
-    findings = placement_module.analyse(board, schematic)
-    coverage = placement_module.coverage(board, schematic)
+    findings = placement_module.analyse(board, schematic, power_paths)
+    coverage = placement_module.coverage(board, schematic, power_paths)
 
     #: what each placement check needs before it can find anything, and what
     #: the reader loses when it is missing
@@ -1513,8 +1690,11 @@ _DRC_CACHE: dict[str, object] = {}
 _NET_IN_BRACKETS = re.compile(r"\[([^\]]+)\]")
 
 
-def _drc_report(pcb_path):
+def _drc_report(pcb_path, region=None):
     """KiCad's own DRC for this board, or `None` with a reason.
+
+    With `region`, only the messages with an item inside it. One with no
+    position at all is about the whole file and is kept.
 
     Opportunistic in exactly the way `_unconnected_nets` already was: a missing
     or broken `kicad-cli` degrades to "the check could not run" and never
@@ -1533,10 +1713,23 @@ def _drc_report(pcb_path):
             _DRC_CACHE[key] = (drc.run_drc(pcb_path), None)
         except (drc.DrcError, OSError) as exc:
             _DRC_CACHE[key] = (None, f"{type(exc).__name__}: {exc}")
-    return _DRC_CACHE[key]
+    report, why_not = _DRC_CACHE[key]
+    if report is None or region is None:
+        return report, why_not
+
+    def here(violation):
+        places = [item.pos for item in violation.items if item.pos is not None]
+        return not places or any(
+            region[0] <= x <= region[2] and region[1] <= y <= region[3]
+            for x, y in places)
+
+    return dataclasses.replace(
+        report, violations=[v for v in report.violations if here(v)],
+        unconnected=[v for v in report.unconnected if here(v)],
+        schematic_parity=[v for v in report.schematic_parity if here(v)]), None
 
 
-def check_drc(pcb_path) -> list[Finding]:
+def check_drc(pcb_path, region=None) -> list[Finding]:
     """KiCad's own rule violations, grouped by rule.
 
     **This reports KiCad's engine; it does not reimplement it** — the same
@@ -1566,7 +1759,7 @@ def check_drc(pcb_path) -> list[Finding]:
     over repeated runs before writing this: rule violations come back
     byte-identical, items and coordinates included.
     """
-    report, why_not = _drc_report(pcb_path)
+    report, why_not = _drc_report(pcb_path, region)
     if report is None:
         return [Finding(
             check="drc", severity="info", score=0.0,
@@ -1662,7 +1855,8 @@ def check_drc(pcb_path) -> list[Finding]:
     return findings
 
 
-def _unconnected_nets(pcb_path) -> tuple[dict[str, int], int, str | None]:
+def _unconnected_nets(pcb_path, region=None
+                      ) -> tuple[dict[str, int], int, str | None]:
     """Which nets `kicad-cli pcb drc` leaves open, and how many breaks each has.
 
     Returns the *net names* and counts, deliberately not the item descriptions.
@@ -1678,7 +1872,7 @@ def _unconnected_nets(pcb_path) -> tuple[dict[str, int], int, str | None]:
     ratsnest count rather than failing the audit. `find_kicad_cli` is only
     verified on macOS (§32.E), so this must not be load bearing.
     """
-    report, why_not = _drc_report(pcb_path)
+    report, why_not = _drc_report(pcb_path, region)
     if report is None:
         return {}, 0, why_not
 
@@ -2419,8 +2613,12 @@ def check_board_state(board: Board, pcb_path=None) -> list[Finding]:
             basis="zones refilled in memory at extraction and the areas compared"))
 
     unconnected = board.connectivity.get("unconnected_count")
+    if board.region is not None:
+        # KiCad's ratsnest count is for the whole panel; the DRC's list has
+        # positions, so it can be asked about this board alone.
+        unconnected = _unconnected_nets(pcb_path, board.region)[1]
     if unconnected:
-        by_net, drc_count, why_not = _unconnected_nets(pcb_path)
+        by_net, drc_count, why_not = _unconnected_nets(pcb_path, board.region)
         # DRC is the authoritative count and the only one that names nets. It
         # is *not* the same measurement as the ratsnest: the unreferenced four-layer board
         # reads 1 here and 2 from `kicad-cli pcb drc` on the identical refilled
@@ -2634,10 +2832,22 @@ def _audit(board: Board, schematic: Schematic | None = None,
 
     resolver = reference_module.ReferenceResolver(board, ground_nets=ground_nets)
     division = panel.partition(board)
+    # What the nets are doing, once, for the checks that are about signals.
+    power = pinfacts.power_nets(board, rail_nets, ground_nets,
+                                declared=net_intent, names=schematic is None)
+    returns = pinfacts.gate_returns(board, schematic)
+    shunted = pinfacts.shunted_grounds(board, ground_nets)
+    switching = pinfacts.switch_nodes(board, schematic, ground_nets,
+                                      declared=net_intent)
+    declared_pairs = list(net_intent.pairs) if net_intent else []
+    pairs += [p for p in declared_pairs if p not in pairs
+              and set(p) <= {n.name for n in board.nets.values()}]
+    limit = (net_intent.limits.get("crosstalk_pct") if net_intent else None)
+    limit = limit / 100.0 if limit is not None else None
 
     run("board_state", lambda: check_board_state(board, pcb_path))
-    drc_report, _ = _drc_report(pcb_path)
-    run("drc", lambda: check_drc(pcb_path),
+    drc_report, _ = _drc_report(pcb_path, board.region)
+    run("drc", lambda: check_drc(pcb_path, board.region),
         note=(f"{len(drc_report.violations)} violation(s): "
               f"{len(drc_report.errors)} error, "
               f"{len(drc_report.warnings)} warning"
@@ -2647,25 +2857,34 @@ def _audit(board: Board, schematic: Schematic | None = None,
     run("panelisation", lambda: check_panelisation(board, division),
         note=(f"{len(division.regions)} copper region(s)"))
     impedance_examined: list[str] = []
+    impedance_skipped: list[str] = []
     run("impedance",
         lambda: check_impedance(board, ground_nets, pairs,
-                                examined=impedance_examined),
+                                examined=impedance_examined, power=power,
+                                skipped=impedance_skipped),
         note=lambda: (
             f"{len(board.stackup.impedance_targets)} fab target(s)"
             + (f" + {len(board.stackup.mirrored_targets())} mirrored onto the "
                f"far side of a symmetric stackup"
                if board.stackup.mirrored_targets() else "")
-            + f", {len(impedance_examined)} net(s) examined"))
-    run("return_path", lambda: check_return_path(resolver, signal_nets),
+            + f", {len(impedance_examined)} net(s) examined"
+            + (f" and {len(impedance_skipped)} left out because they carry "
+               f"power ({'/'.join(sorted(impedance_skipped))})"
+               if impedance_skipped else "")))
+    run("return_path",
+        lambda: check_return_path(resolver, signal_nets, power, returns,
+                                  shunted),
         note=f"{len(signal_nets)} signal nets")
     run("layer_transition",
-        lambda: check_layer_transitions(resolver, signal_nets, rise_time_ps),
+        lambda: check_layer_transitions(resolver, signal_nets, rise_time_ps,
+                                        returns, shunted),
         note=(f"stitch limit "
               f"{reference_module.stitching_distance_limit_mm(rise_time_ps, fraction=STITCH_LIMIT_FRACTION):.1f} mm "
               f"at {rise_time_ps:.0f} ps"))
     pairs_found: list[str] = []
     run("differential_pair",
-        lambda: check_differential_pairs(board, schematic, found=pairs_found),
+        lambda: check_differential_pairs(board, schematic, found=pairs_found,
+                                         declared=declared_pairs),
         note=lambda: (f"{len(pairs_found)} pair(s) found from "
                       + ("device pin names and net names" if schematic
                          else "net names only")))
@@ -2676,15 +2895,25 @@ def _audit(board: Board, schematic: Schematic | None = None,
     # need one. It spans both because they share `cache`, which is worth about
     # 300 s on the four-layer board — and because a pool built twice would pay
     # its spawn-and-import cost twice.
+    crosstalk_surveyed: list = []
     with solvepool.attached(cache):
         run("crosstalk",
             lambda: check_crosstalk(board, ground_nets, rail_nets, rise_time_ps,
-                                    cache),
-            note=f"ranked at {rise_time_ps:.0f} ps edges")
+                                    cache, limit, crosstalk_surveyed),
+            note=lambda: (f"{len(crosstalk_surveyed)} net(s) surveyed, "
+                          f"ranked at {rise_time_ps:.0f} ps edges"
+                          + (f" against your limit of {limit:.0%}"
+                             if limit is not None else "")))
         run("broadside",
             lambda: check_broadside(board, ground_nets, rail_nets, rise_time_ps,
-                                    cache),
+                                    cache, limit),
             note=f"{len(adjacent)} adjacent layer pair(s)")
+    noise_coverage: dict = {}
+    run("noisy_pour",
+        lambda: noise_module.check(board, schematic, switching, power,
+                                   ground_nets, noise_coverage),
+        note=lambda: (f"{noise_coverage.get('noisy', 0)} switching net(s) "
+                      f"recognised from pin names"))
     run("conductor_neck", lambda: check_conductor_necks(board, rail_nets))
     copper_oz = {layer.name: (layer.copper_weight_oz or
                               (1.0 if layer.name in (board.copper_layers[0],
@@ -2771,8 +3000,11 @@ def _audit(board: Board, schematic: Schematic | None = None,
                   if bom_comparison and bom_comparison.source_path
                   else f"{bom_comparison.compared} part(s) against the BOM"
                   if bom_comparison else "no BOM supplied or found"))
-        placement_coverage = placement_module.coverage(board, schematic)
-        run("placement", lambda: check_placement(board, schematic),
+        declared_paths = tuple(power_paths.paths) if power_paths else ()
+        placement_coverage = placement_module.coverage(board, schematic,
+                                                       declared_paths)
+        run("placement",
+            lambda: check_placement(board, schematic, declared_paths),
             note=(f"{placement_coverage['decoupling_loops']} decoupling loop(s), "
                   f"{placement_coverage['feedback_pins']} feedback pin(s), "
                   f"{placement_coverage['crystals']} crystal(s), "
@@ -2914,6 +3146,17 @@ def _audit(board: Board, schematic: Schematic | None = None,
             f"rise")
 
     findings.sort(key=lambda f: f.rank)
+    # After every severity is final, because two findings are the same only
+    # when they ended up at the same one.
+    repeated = blocks_module.find(board, schematic)
+    twins = blocks_module.mark(findings, repeated)
+    if repeated:
+        assumptions.append(
+            "repeated blocks: " + "; ".join(
+                f"`{b.name}` in {len(b.copies)} copies ({', '.join(b.copies)})"
+                for b in repeated)
+            + f". {twins} finding(s) are the same in more than one copy and say "
+              f"so; one that is in a single copy means the copies differ there")
     origin = board._data.get("source", {}).get("file")
     return AuditReport(
         board=(Path(origin).stem if origin
@@ -2925,13 +3168,20 @@ def _audit(board: Board, schematic: Schematic | None = None,
         intent=inferred.summary() if inferred else None,
         net_classes=net_class_summary, net_class_map=classes,
         intent_evidence=intent_evidence, assumptions=assumptions,
-        seconds=time.time() - started, power_paths_result=power_result)
+        seconds=time.time() - started, power_paths_result=power_result,
+        blocks=repeated)
 
 
 def audit_files(pcb_path, stackup_path, schematic_path=None,
                 thermal_path=None, net_intent_path=None, bom_path=None,
-                power_paths_path=None, **kwargs) -> AuditReport:
+                power_paths_path=None, region=None, **kwargs) -> AuditReport:
     """Load a board, its stackup and its schematic, then audit the lot.
+
+    ``region`` reviews **one board of a panel**: `(x0, y0, x1, y1)` in board
+    millimetres. The copper, the parts and KiCad's messages outside it are left
+    out, and so are the schematic's parts that sit on the rest of the panel —
+    otherwise parity would report every one of them as missing. The BOM is
+    still compared with the whole schematic, because it lists the whole panel.
 
     The schematic defaults to the one beside the board, which is where KiCad
     puts it. Without one the audit falls back to net-name heuristics for ground
@@ -2978,6 +3228,12 @@ def audit_files(pcb_path, stackup_path, schematic_path=None,
                    ("power paths", power_paths_path))
                   if value is False]
     board = Board.from_kicad(pcb_path)
+    elsewhere: set[str] = set()
+    if region is not None:
+        whole = board
+        board = whole.cropped(region)
+        elsewhere = ({f.ref for f in whole.footprints}
+                     - {f.ref for f in board.footprints})
     stackup, problems = load_and_validate(stackup_path, board.copper_layers)
     board.bind_stackup(stackup)
 
@@ -3019,10 +3275,31 @@ def audit_files(pcb_path, stackup_path, schematic_path=None,
         except bom_module.BomError:
             comparison = None
 
+    if region is not None:
+        here = {f.ref for f in board.footprints}
+        if schematic is not None:
+            schematic = schematic.without(elsewhere)
+        if manifest is not None:
+            manifest.parts = {ref: part for ref, part in manifest.parts.items()
+                              if ref not in elsewhere}
+        if power_paths is not None:
+            gone = [p.name for p in power_paths.paths if any(
+                spec.split(".")[0] not in here
+                for spec in (*p.source, *(s for sink in p.sinks
+                                          for s in sink.pads)))]
+            power_paths = power_paths.without(gone)
+            if not power_paths.paths:
+                power_paths = None
+
     report = audit(board, schematic, thermal=manifest, pcb_path=pcb_path,
                    net_intent=net_intent, bom_comparison=comparison,
                    power_paths=power_paths, **kwargs)
     report.assumptions = [f"stackup: {p}" for p in problems] + report.assumptions
+    if region is not None:
+        report.assumptions.insert(0, (
+            f"ONLY x {region[0]:g} to {region[2]:g}, y {region[1]:g} to "
+            f"{region[3]:g} mm was reviewed. {len(elsewhere)} part(s) are "
+            f"elsewhere on the panel and nothing here says anything about them"))
     if suppressed:
         report.assumptions.append(
             f"the caller suppressed auto-discovery of: "
@@ -3148,7 +3425,7 @@ never land in the stackup slot again.
   *.stackup.yaml    if omitted, one beside the board or in its review/ folder
                     is used. Two that DISAGREE is refused, so you can ask the
                     user which is meant; answer with --stackup <path>
-  *.kicad_sch       enables placement and parity. NOT the eight schematic
+  *.kicad_sch       enables placement and parity. NOT the schematic
                     checks — those are `python -m pcbreview.schematic_audit`
   *.thermal.yaml    junction temperatures
   *.netintent.yaml  what the user says their nets are for

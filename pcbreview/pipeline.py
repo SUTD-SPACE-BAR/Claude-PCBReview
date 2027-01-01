@@ -12,7 +12,7 @@ identical.**
 
 The thing that is genuinely new here is running **both entry points**. Passing a
 schematic to `pcbreview.audit` enables `placement` and `parity`; it does not run
-the eight schematic checks. A session that ran only the layout audit reported a
+the schematic checks. A session that ran only the layout audit reported a
 schematic as clean while `/SCL` and `/SDA` were each driven by two output pins.
 `review()` runs both, always, and when it cannot, the report says so in the one
 place a reader cannot miss (rule 0).
@@ -25,10 +25,13 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from pcbreview import blocks as blocks_module            # noqa: E402
 from pcbreview import bom as bom_module                  # noqa: E402
 from pcbreview import inputs as inputs_module            # noqa: E402
+from pcbreview import netclass as netclass_module        # noqa: E402
 from pcbreview.audit import audit_files                  # noqa: E402
 from pcbreview.findings import AuditError                # noqa: E402
+from pcbreview.model import BoardError                   # noqa: E402
 from pcbreview.schematic_audit import audit_schematic_file  # noqa: E402
 from pcbreview.stackup import StackupGateError           # noqa: E402
 
@@ -371,7 +374,7 @@ def discover(target, schematic=None) -> Project:
 # The run
 # ---------------------------------------------------------------------------
 
-def _load_board(board_path: Path, stackup_path: Path):
+def _load_board(board_path: Path, stackup_path: Path, region=None):
     """The audited board, loaded again for the app, with its stackup bound.
 
     Deliberately the same three calls `audit_files` makes, in the same order —
@@ -389,14 +392,20 @@ def _load_board(board_path: Path, stackup_path: Path):
     from pcbreview.stackup import load_and_validate
 
     board = Board.from_kicad(board_path)
+    if region is not None:
+        board = board.cropped(region)
     stackup, _problems = load_and_validate(stackup_path, board.copper_layers)
     board.bind_stackup(stackup)
     return board
 
 
 def review(project: Project, *, refill: bool = False, keep_board: bool = False,
-           workdir=None, **audit_kwargs) -> ReviewResult:
+           workdir=None, region=None, **audit_kwargs) -> ReviewResult:
     """Run both entry points over `project` and select what must be reported.
+
+    `region` reviews one board of a panel, `(x0, y0, x1, y1)` in mm: see
+    `audit.audit_files`. The *schematic* review is of the whole schematic either
+    way, because a panel has one and its checks are not about places.
 
     `refill` copies the board to a temp directory and refills its zones with
     `kicad-cli` first (`server/extraction/refill.py`). **Off by default**, and
@@ -470,16 +479,19 @@ def review(project: Project, *, refill: bool = False, keep_board: bool = False,
                 board_path, project.stackup,
                 _pin(project.schematic), _pin(project.thermal),
                 _pin(project.netintent), _pin(project.bom),
-                power_paths_path=_pin(project.powerpaths),
+                power_paths_path=_pin(project.powerpaths), region=region,
                 **audit_kwargs)
-        except (AuditError, StackupGateError) as exc:
+        except (AuditError, BoardError, StackupGateError) as exc:
             raise PipelineError(f"{project.board.name}: {exc}") from exc
 
         schematic_report = None
         state, note = "not_supplied", None
         if project.schematic is not None:
             try:
-                schematic_report = audit_schematic_file(project.schematic)
+                schematic_report = audit_schematic_file(
+                    project.schematic, net_intent=(
+                        netclass_module.load_intent(project.netintent)
+                        if project.netintent else None))
                 state = "reviewed"
             except (AuditError, OSError, ValueError) as exc:
                 state, note = "failed", f"{type(exc).__name__}: {exc}"
@@ -491,7 +503,7 @@ def review(project: Project, *, refill: bool = False, keep_board: bool = False,
             # extraction cache means this re-reads the JSON the audit produced
             # rather than re-running KiCad, so the geometry is the same
             # geometry and not merely an equivalent one.
-            board = _load_board(board_path, project.stackup)
+            board = _load_board(board_path, project.stackup, region)
     finally:
         if temp is not None:
             temp.cleanup()
@@ -510,6 +522,11 @@ def review(project: Project, *, refill: bool = False, keep_board: bool = False,
     # Kept whole, before `ignore` takes any of them out, so a policy change can
     # be undone without re-auditing — `Session.reapply_policy` restores from
     # these. They are the findings the *checks* produced.
+    if schematic_report is not None:
+        blocks_module.mark(schematic_report.findings, layout.blocks)
+    if region is not None:
+        notes.append("the schematic review covers the whole panel's schematic, "
+                     "not only the board that was asked for")
     all_layout = list(layout.findings)
     all_schematic = (list(schematic_report.findings)
                      if schematic_report is not None else [])

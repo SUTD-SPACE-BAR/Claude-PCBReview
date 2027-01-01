@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import _schematic_base as base
@@ -399,6 +399,22 @@ class Schematic:
     nets: list[Net]
     diagnostics: list[str]
     title: dict[str, str] = field(default_factory=dict)
+
+    def without(self, references) -> "Schematic":
+        """The same circuit with these parts taken out of it.
+
+        For reviewing one board of a panel, whose one schematic holds the parts
+        of every board on it. A net left with no pin goes too; one left with a
+        single pin stays, because it really does leave this board.
+        """
+        gone = set(references)
+        nets = []
+        for net in self.nets:
+            pins = [p for p in net.pins if p.reference not in gone]
+            if pins or not net.pins:
+                nets.append(replace(net, pins=pins))
+        return replace(self, nets=nets, components=[
+            c for c in self.components if c.reference not in gone])
 
     @property
     def nets_by_name(self) -> dict[str, Net]:
@@ -917,6 +933,12 @@ def netlist(top: str | Path) -> Schematic:
                     f"{sheet.label_prefix}: {raw['reference']} has no instance "
                     f"entry for this sheet path; using the Reference property")
 
+            if not raw.get("has_symbol", True):
+                diagnostics.append(
+                    f"{sheet.label_prefix}: {reference} ({raw['lib_id']}) has no "
+                    f"symbol saved in the file, so its pins are not known and "
+                    f"no net lists them")
+
             is_power_symbol = (reference.startswith("#PWR")
                                or raw["lib_id"].startswith("power:"))
             component = Component(
@@ -934,7 +956,13 @@ def netlist(top: str | Path) -> Schematic:
             for pin in raw.get("pins", []):
                 identifier = node(sheet.index, pin["x"], pin["y"])
                 if is_power_symbol:
-                    power_at.append((identifier, raw["value"]))
+                    # Only a `power_in` pin names a net. `PWR_FLAG` is also a
+                    # power symbol, with a `power_out` pin: it tells the ERC
+                    # that a net is driven and says nothing about its name.
+                    # Taken as a name, two flags on two supplies shorted them
+                    # together here, on a board where KiCad kept them apart.
+                    if pin["type"] != "power_out":
+                        power_at.append((identifier, raw["value"]))
                     continue
                 reference_pin = PinRef(reference, pin["number"], pin["name"],
                                        pin["type"], sheet.index)

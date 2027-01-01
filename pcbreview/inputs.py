@@ -57,6 +57,8 @@ _YAML_SIGNATURES = {
     "layers": "stackup",
     "parts": "thermal",
     "nets": "netintent",
+    "limits": "netintent",
+    "pairs": "netintent",
     "paths": "powerpaths",
 }
 
@@ -123,14 +125,18 @@ def _classify_yaml(path: Path, head: str) -> str:
         # Malformed YAML is still identifiably a manifest attempt; fall back to
         # the raw text so the caller can say which slot it was meant for and
         # let the real loader produce the real syntax error.
-        matched = [kind for key, kind in _YAML_SIGNATURES.items()
-                   if f"\n{key}:" in f"\n{head}"]
+        matched = sorted({kind for key, kind in _YAML_SIGNATURES.items()
+                          if f"\n{key}:" in f"\n{head}"})
         return matched[0] if len(matched) == 1 else "unknown"
 
     if not isinstance(document, dict):
         return "unknown"
-    matched = [kind for key, kind in _YAML_SIGNATURES.items()
-               if key in document]
+    # A plan for `pinassign` names layers too. Kept in the project, as it is
+    # meant to be, it was read as a second stackup and stopped every review.
+    if {"chip", "signals"} & set(document):
+        return "unknown"
+    matched = sorted({kind for key, kind in _YAML_SIGNATURES.items()
+                      if key in document})
     # Two signatures in one document is ambiguous and must not be guessed at.
     return matched[0] if len(matched) == 1 else "unknown"
 

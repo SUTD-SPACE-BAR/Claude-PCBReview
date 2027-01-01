@@ -83,6 +83,9 @@ EVIDENCE_COLOUR = "#FF3B30"
 #: Wider than a trace on purpose — it has to read against the trace it
 #: sits on top of.
 EVIDENCE_LINE_MM = 0.30
+#: How strongly a named net's pour is tinted. Light enough that a track of
+#: another net crossing it still reads.
+POUR_OPACITY = 0.35
 MARGIN_MM = 3.0
 
 _HEX = re.compile(r"#([0-9A-Fa-f]{6})")
@@ -285,8 +288,24 @@ def _has_area(geometry) -> bool:
     return geometry is not None and not geometry.is_empty and geometry.area > 0
 
 
-def net_geometry(board: Board, net: str, layers: list[str]):
-    """Every piece of copper a net has on the given layers, unioned."""
+def net_pour(board: Board, net: str, layers: list[str]):
+    """A net's poured copper on the given layers, or `None` if it has none."""
+    fills = [zone.fill_on(layer) for zone in board.zones
+             if not zone.is_rule_area and zone.net_name == net
+             for layer in layers if layer in zone.layers]
+    fills = [f for f in fills if not f.is_empty]
+    return unary_union(fills) if fills else None
+
+
+def net_geometry(board: Board, net: str, layers: list[str],
+                 pours: bool = False):
+    """Every piece of copper a net has on the given layers, unioned.
+
+    Tracks, vias and pads, and with `pours` its poured copper as well. Left
+    out by default because a crop is taken around what this returns, and a
+    ground net's pour is the whole board; `render(pours=True)` draws the pour
+    without letting it set the crop.
+    """
     try:
         code = board.net(net).code
     except KeyError:
@@ -298,6 +317,8 @@ def net_geometry(board: Board, net: str, layers: list[str]):
                 pieces.append(via.pad_on(layer))
     pieces += [p.copper for p in board.pads_on_net(code)
                if any(p.on_layer(layer) for layer in layers)]
+    if pours:
+        pieces.append(net_pour(board, net, layers))
     pieces = [g for g in pieces if g is not None and not g.is_empty]
     return unary_union(pieces) if pieces else None
 
@@ -363,30 +384,45 @@ def _wrap(caption: str, width: float, font_size: float) -> list[str]:
     return lines or [""]
 
 
-def _legend(x: float, y: float, width: float, height: float, caption: str,
-            entries: list[tuple[str, str]], layers: list[str]) -> list[str]:
-    """A caption block drawn in board units at the top-left of the crop.
+def _band_height(width: float, height: float, caption: str,
+                 entries: int) -> tuple[float, list[str]]:
+    """How tall the caption band is, in board units, and its wrapped lines.
 
-    The band is sized to the wrapped caption rather than assuming one line,
-    so a long explanation grows the block instead of being cut off.
+    Sized from the crop's longer side so the text is the same size in every
+    picture, and grown to the caption instead of assuming one line.
+    """
+    scale = max(width, height)
+    line = scale * 0.022
+    wrapped = _wrap(caption, width - 2 * scale * 0.012, line * 0.50)
+    # Not every line is a full `line`: a caption line advances 0.72 of one.
+    return line * (len(wrapped) * 0.72 + entries + 1.1), wrapped
+
+
+def _legend(x: float, y: float, width: float, height: float, wrapped: list[str],
+            entries: list[tuple[str, str]], layers: list[str],
+            band: float) -> list[str]:
+    """The caption and the colour key, in a band **above** the crop.
+
+    The band used to be drawn over the top of the crop, at 55% black. It hid
+    the copper there, and on a small crop that was the copper the picture was
+    about. So the picture grows by the band instead: `render` extends the view
+    upward by `_band_height`, and the crop itself is never covered.
     """
     scale = max(width, height)
     pad = scale * 0.012
     line = scale * 0.022
     caption_size = line * 0.50
-    wrapped = _wrap(caption, width - 2 * pad, caption_size)
     head = len(wrapped)
-    out = [f'<rect x="{x}" y="{y}" width="{width}" '
-           f'height="{line * (len(entries) + 0.9 + head):.4f}" fill="#000000" '
-           f'fill-opacity="0.55"/>']
+    out = [f'<rect x="{x:.4f}" y="{y:.4f}" width="{width:.4f}" '
+           f'height="{band:.4f}" fill="#05080F"/>']
     for index, text in enumerate(wrapped):
         out.append(
-            f'<text x="{x + pad:.4f}" y="{y + line * (1.1 + index * 0.72):.4f}" '
+            f'<text x="{x + pad:.4f}" y="{y + line * (0.9 + index * 0.72):.4f}" '
             f'fill="#FFFFFF" font-family="Helvetica,Arial,sans-serif" '
             f'font-size="{caption_size:.4f}" font-weight="600">'
             f'{_escape(text)}</text>')
     for index, (label, colour) in enumerate(entries):
-        row = y + line * (1.1 + head * 0.72 + 0.9 + index)
+        row = y + line * (0.9 + head * 0.72 + 0.6 + index)
         out.append(
             f'<rect x="{x + pad:.4f}" y="{row - line * 0.42:.4f}" '
             f'width="{line * 0.5:.4f}" height="{line * 0.5:.4f}" '
@@ -413,8 +449,14 @@ def render(board: Board, pcb_path: str | Path, nets: list[str], caption: str,
            browser: str | None = None,
            kicad_cli: str | None = None,
            region: tuple[float, float, float, float] | None = None,
-           plot_cache: dict | None = None) -> Rendered:
+           plot_cache: dict | None = None,
+           pours: bool = False) -> Rendered:
     """Plot the board, dim it, and draw the finding's own copper on top.
+
+    `pours` also draws each named net's poured copper, translucent and in the
+    net's own colour. Without it nobody can tell from one picture whether the
+    pour around a track is ground or the battery. It never sets the crop: a
+    ground pour is the whole board.
 
     `evidence` is optional shapely geometry drawn in a distinct colour — the
     gap polygons for a return-path finding, the coupled run for a crosstalk
@@ -450,6 +492,11 @@ def render(board: Board, pcb_path: str | Path, nets: list[str], caption: str,
     drawn = [g for g in geometries.values() if g is not None and not g.is_empty]
     if evidence is not None and not evidence.is_empty:
         drawn.append(evidence)
+    poured = ({net: net_pour(board, net, layers) for net in nets}
+              if pours else {})
+    if not drawn and any(g is not None for g in poured.values()):
+        # A net that is nothing but a pour: then the pour is the subject.
+        drawn = [g for g in poured.values() if g is not None]
     if not drawn and region is None:
         raise RenderError(f"nothing to draw: none of {nets} has copper on "
                           f"{', '.join(layers)}")
@@ -477,14 +524,20 @@ def render(board: Board, pcb_path: str | Path, nets: list[str], caption: str,
         max_y += margin_mm
     width = max_x - min_x
     height = max_y - min_y
-    scale = min(MAX_PIXELS / width, MAX_PIXELS / height)
 
     overlay: list[str] = []
     entries: list[tuple[str, str]] = []
     for index, (net, geometry) in enumerate(geometries.items()):
-        if geometry is None or geometry.is_empty:
-            continue
         colour = HIGHLIGHTS[index % len(HIGHLIGHTS)]
+        pour = poured.get(net)
+        if pour is not None:
+            overlay.append(f'<path d="{path_data(pour)}" fill="{colour}" '
+                           f'fill-opacity="{POUR_OPACITY}" '
+                           f'fill-rule="evenodd"/>')
+        if geometry is None or geometry.is_empty:
+            if pour is not None:
+                entries.append((f"{net} (poured)", colour))
+            continue
         data = path_data(geometry)
         overlay.append(
             f'<g><path d="{data}" fill="none" stroke="{colour}" '
@@ -492,7 +545,8 @@ def render(board: Board, pcb_path: str | Path, nets: list[str], caption: str,
             f'stroke-linejoin="round"/>'
             f'<path d="{data}" fill="{colour}" fill-opacity="0.92" '
             f'fill-rule="evenodd" stroke="{colour}" stroke-width="0.03"/></g>')
-        entries.append((net, colour))
+        entries.append((f"{net}, its pour lighter" if pour is not None
+                        else net, colour))
 
     if evidence is not None and not evidence.is_empty:
         # A filled polygon wants a hairline outline; a bare centreline needs a
@@ -518,8 +572,14 @@ def render(board: Board, pcb_path: str | Path, nets: list[str], caption: str,
             f'<circle cx="{marker[0]:.4f}" cy="{marker[1]:.4f}" '
             f'r="{radius * 0.12:.4f}" fill="{EVIDENCE_COLOUR}"/>')
 
-    overlay += _legend(min_x, min_y, width, height, caption, entries,
-                       list(layers))
+    # The band goes above the crop, so the crop grows upward by its height and
+    # nothing in the box that was asked for is covered.
+    band, wrapped = _band_height(width, height, caption, len(entries))
+    overlay += _legend(min_x, min_y - band, width, height, wrapped, entries,
+                       list(layers), band)
+    min_y -= band
+    height += band
+    scale = min(MAX_PIXELS / width, MAX_PIXELS / height)
 
     pixel_width = max(int(width * scale), 1)
     pixel_height = max(int(height * scale), 1)
@@ -548,8 +608,8 @@ def render(board: Board, pcb_path: str | Path, nets: list[str], caption: str,
                 "PCBREVIEW_BROWSER to rasterise.")
 
     return Rendered(svg=svg_path, png=png_path, width_mm=width,
-                    height_mm=height, layers=list(layers), nets=list(nets),
-                    note=note)
+                    height_mm=height - band, layers=list(layers),
+                    nets=list(nets), note=note)
 
 
 def stem_for(nets: list[str], prefix: str = "",
@@ -649,9 +709,16 @@ _USAGE = """\
 usage: python -m pcbreview.render <board.kicad_pcb> <out_dir> [net ...]
                                  [--layers F.Cu,In1.Cu] [--caption TEXT]
                                  [--bbox x0,y0,x1,y1 | --around x,y,r]
+                                 [--no-pours] [--against OLD.kicad_pcb]
 
-  --caption TEXT       printed under the image; this is where the explanation
-                       goes
+  --caption TEXT       printed in a band above the image; this is where the
+                       explanation goes
+  --no-pours           draw only tracks, vias and pads of the named nets. By
+                       default their pours are tinted in the same colour
+  --against OLD        draw the old and the new version side by side, with new
+                       or changed copper outlined in red. Nets, --layers and
+                       the region work as usual; without a region the crop is
+                       everything that changed
   --layers L,L         restrict the drawing to these copper layers
   --bbox x0,y0,x1,y1   crop to this box in board millimetres instead of to the
                        named nets' copper. Nets become optional
@@ -701,11 +768,16 @@ def main(argv: list[str]) -> int:
     rest = argv[3:]
     layers = None
     caption = None
-    bbox = around = None
+    bbox = around = against = None
+    pours = True
     nets = []
     index = 0
     while index < len(rest):
-        if rest[index] in ("--layers", "--caption", "--bbox", "--around"):
+        if rest[index] == "--no-pours":
+            pours = False
+            index += 1
+        elif rest[index] in ("--layers", "--caption", "--bbox", "--region",
+                             "--around", "--against"):
             if index + 1 >= len(rest):
                 sys.stderr.write(f"{rest[index]} needs a value\n")
                 return 2
@@ -714,11 +786,17 @@ def main(argv: list[str]) -> int:
                 layers = value.split(",")
             elif rest[index] == "--caption":
                 caption = value
-            elif rest[index] == "--bbox":
+            elif rest[index] in ("--bbox", "--region"):
                 bbox = value
+            elif rest[index] == "--against":
+                against = value
             else:
                 around = value
             index += 2
+        elif rest[index].startswith("--"):
+            # Taken as a net, this drew nothing and blamed the layers.
+            sys.stderr.write(f"unknown option {rest[index]}\n{_USAGE}")
+            return 2
         else:
             nets.append(rest[index])
             index += 1
@@ -728,6 +806,19 @@ def main(argv: list[str]) -> int:
     except RenderError as exc:
         sys.stderr.write(f"{exc}\n")
         return 2
+    if against is not None:
+        from pcbreview import sidebyside
+
+        try:
+            made = sidebyside.draw(
+                Board.from_kicad(against), Board.from_kicad(pcb), out_dir,
+                nets=nets, layers=layers, region=region, caption=caption,
+                pours=pours)
+        except RenderError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 2
+        print(made)
+        return 0
     if not nets and region is None:
         sys.stderr.write("name at least one net, or give --bbox / --around\n")
         return 2
@@ -739,7 +830,7 @@ def main(argv: list[str]) -> int:
         result = render(board, pcb, nets, caption or default_caption, out_dir,
                         stem_for(nets, layers=layers, caption=caption,
                                  region=region),
-                        layers=layers, region=region)
+                        layers=layers, region=region, pours=pours)
     except RenderError as exc:
         # A refusal is a message to the user, not a traceback. An inverted
         # --bbox is the easy one to type and used to print a stack.

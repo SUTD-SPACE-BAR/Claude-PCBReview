@@ -2,7 +2,7 @@
 
 **A design review of your KiCad board, computed rather than guessed.**
 
-Thirty checks measure your copper — return paths, impedance, crosstalk,
+Thirty-five checks measure your copper — return paths, impedance, crosstalk,
 current capacity, junction temperatures, placement, board-versus-schematic
 parity — and hand back a ranked list of findings, each carrying the number it
 came from, the geometry it was measured on, and what would change its
@@ -262,8 +262,8 @@ python -m pip install -r "$HOME\.claude\skills\pcbreview\requirements.txt"
 cd "$HOME\.claude\skills\pcbreview"; python -m pytest tests/ -q
 ```
 
-A correct install prints **`809 passed, 88 skipped`**, or `804 passed, 93
-skipped` if you have not installed the optional `pdfplumber`. Those 809 need
+A correct install prints **`1156 passed, 88 skipped`**, or `1151 passed, 93
+skipped` if you have not installed the optional `pdfplumber`. Those 1156 need
 no board of yours: they are closed-form physics (analytic limits, IPC-2152,
 exact crosstalk identities, a Laplace solve against a rectangle) plus the
 tool's own refusals. The skips are opt-in tests that run against a board *you*
@@ -292,6 +292,10 @@ Ask Claude in your own words, and say where the board is:
 > Will U3 overheat?
 >
 > Check the board against the schematic.
+>
+> I moved the clock and added a debug header. Did I break anything?
+>
+> Is there room to route `/DATA` to J4, and if not, what is in the way?
 
 Claude asks which fab stackup you ordered, runs the review, and comes back
 with the findings grouped by cause, pictures of the copper they name, what it
@@ -312,6 +316,19 @@ this one:
 - A picture of any net, part or area of the board
 - Board, schematic and BOM compared
 - What changed since the last review
+- **What an edit did**: two versions side by side with the new copper outlined,
+  ground lost, planes squeezed, and only the *new* KiCad messages
+- Whether a clock will ring, and whether it needs its series resistor
+- How wrong a current-sense chip reads because of its layout, in per cent
+- How hot at each load, and for how long it can take the highest
+- **Route a bus or a whole board to goals you set**: it tries by itself, shows you
+  different solutions that meet all of them, each laid on a *copy* and passed by KiCad's
+  DRC, or says what is in the way
+- Whether one more net can get through, and what blocks it if not
+- Whether two stacked boards collide, and whether two copies on a panel are
+  really identical
+- Capacitor voltages, and fewer different parts to pay loading fees for
+- Which microcontroller pins to use, before you route
 - Turn down a check that doesn't apply to your design
 
 ### What you hand over
@@ -436,7 +453,8 @@ the datum it wants. You tell Claude in a sentence, Claude records it, and that
 record is the only thing that quietens anything.
 
 **It never writes to your design.** Reading a board does not modify it, and a
-test asserts the file's timestamp is unchanged. The only files it adds are
+test asserts the file's timestamp is unchanged. Asked for a route, it prints and
+draws one and leaves drawing it in KiCad to you. The only files it adds are
 small ones beside the board that record what you told it: the stackup you
 chose, your answers about nets, the currents your power paths carry, and the
 datasheet figures it read. Findings
@@ -445,10 +463,11 @@ folder beside your board — every run's data, yours to read, commit or delete.
 
 ### How it is checked
 
-- **809 tests that need no board of yours**: closed-form physics, IPC-2152,
+- **1,156 tests that need no board of yours**: closed-form physics, IPC-2152,
   exact crosstalk identities, a Laplace solve against a rectangle, current
-  flow and heat spreading against their exact answers, plus the tool's own
-  refusals. Run them yourself; the count to expect is above.
+  flow and heat spreading against their exact answers, a ringing line against
+  the bounce diagram, invented boards whose answers can be worked out by hand,
+  plus the tool's own refusals. Run them yourself; the count to expect is above.
 - **The heat model is calibrated to measured data.** On IPC-2152's own test
   board (one trace, 1.78 mm, no planes, still air) its still-air temperatures
   land within 14% below to 19% above IPC-2152 across 54 outer-trace cases, and
@@ -486,8 +505,8 @@ check went four boards before anyone noticed it was blind.
 
 ## Going deeper
 
-- [SKILL.md](SKILL.md) — the instructions Claude follows, including every
-  command it runs.
+- [SKILL.md](SKILL.md) — the instructions Claude follows, and
+  [docs/skill/](docs/skill/) the topics it reads when it reaches them.
 - [REFERENCE.md](REFERENCE.md) — how each module works, what it was validated
   against, and where every threshold came from. Read this before changing one.
 - [INSTALL.md](INSTALL.md) — installing from the release archive, per platform,

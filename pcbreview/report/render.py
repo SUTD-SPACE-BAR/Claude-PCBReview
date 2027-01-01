@@ -15,6 +15,7 @@ from __future__ import annotations
 import dataclasses
 import json
 
+from pcbreview.findings import share
 from pcbreview.report.generate import GROUP_MIN
 from pcbreview.report.model import SEVERITY_ORDER, Report
 
@@ -35,6 +36,19 @@ def _drc_violations(report: Report) -> int:
 def _finding_lines(ref, indent: str = "") -> list[str]:
     lines = [f"{indent}{_severity_tag(ref.severity)} {ref.title}"]
     pad = f"{indent}             "
+    twin = (ref.measurement or {}).get("twin_of")
+    if twin:
+        # The second copy of a repeated block. Listed, counted and placed like
+        # any other finding; only the reasoning is not printed a second time.
+        lines.append(f"{pad}{ref.detail[-1]}")
+        lines.append(f"{pad}its evidence is under \"{twin}\"")
+        if ref.location:
+            lines.append(f"{pad}at ({ref.location[0]:.2f}, "
+                         f"{ref.location[1]:.2f})"
+                         + (f" on {', '.join(ref.layers)}" if ref.layers else ""))
+        lines.append(f"{pad}selected by: {', '.join(ref.rules)}  "
+                     f"[{ref.source}/{ref.check}]")
+        return lines
     for line in ref.detail:
         lines.append(f"{pad}{line}")
     if ref.location:
@@ -120,6 +134,26 @@ def text(report: Report) -> str:
         out.append(f"       {source}: {total} finding(s) — {by}")
     out += ["", _RULE]
 
+    # A finding is printed in full once, and a line several of them repeat is a
+    # note they name. The second time a finding is listed its title is enough.
+    severe = [_finding_lines(ref, "   ") for ref in report.severe]
+    first = {(ref.source, ref.check, ref.title) for ref in report.severe}
+    grouped = []
+    for group in report.groups:
+        for ref in group.members:
+            if (ref.source, ref.check, ref.title) in first:
+                grouped.append([f"     {_severity_tag(ref.severity)} {ref.title}"
+                                f"  (in full in 1)"])
+            else:
+                grouped.append(_finding_lines(ref, "     "))
+    notes, shared = share(severe + grouped)
+    severe, grouped = shared[:len(severe)], iter(shared[len(severe):])
+    if notes:
+        out.append("NOTES — each is true of every finding in 1 and 2 that names "
+                   "its letter")
+        out += [f"  {note}" for note in notes]
+        out += ["", _RULE]
+
     out.append(f"1. EVERY CRITICAL AND MAJOR — {len(report.severe)}")
     out.append("   Reported in full, with no exception. A finding you think is "
                "insignificant")
@@ -127,9 +161,8 @@ def text(report: Report) -> str:
     out.append("")
     if not report.severe:
         out.append("   none at these severities")
-    for ref in report.severe:
-        out += _finding_lines(ref, "   ")
-        out.append("")
+    for lines in severe:
+        out += [*lines, ""]
     out.append(_RULE)
 
     out.append(f"2. EVERY GROUP OF {GROUP_MIN} OR MORE — "
@@ -146,8 +179,8 @@ def text(report: Report) -> str:
                 else f", on {', '.join(group.nets)}" if group.nets else "")
         out.append(f"   === {_severity_tag(group.worst)} {group.cause} — "
                    f"{group.count} finding(s) ({by}){nets}  [{group.source}]")
-        for ref in group.members:
-            out += _finding_lines(ref, "     ")
+        for _ in group.members:
+            out += next(grouped)
         out.append("")
     out.append(_RULE)
 

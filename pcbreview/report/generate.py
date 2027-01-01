@@ -137,7 +137,7 @@ def _rule_0(layout, schematic, state: str, note: str | None
     """Both entry points, or an explicit statement that one did not run.
 
     `python -m pcbreview.audit board.kicad_pcb board.kicad_sch` enables
-    `placement` and `parity`. It does **not** run the eight schematic checks.
+    `placement` and `parity`. It does **not** run the schematic checks.
     A session that ran only the layout audit reported a schematic as clean
     while `/SCL` and `/SDA` were each driven by two output pins.
     """
@@ -163,7 +163,7 @@ def _rule_0(layout, schematic, state: str, note: str | None
 
     reasons = {
         "not_supplied": ("no schematic was supplied, so the schematic was NOT "
-                         "reviewed. The eight schematic checks did not run and "
+                         "reviewed. The schematic checks did not run and "
                          "nothing here says anything about the netlist"),
         "not_run": ("`pcbreview.schematic_audit` was NOT run, so the schematic "
                     "has NOT been reviewed — passing a schematic to the layout "

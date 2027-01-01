@@ -86,12 +86,6 @@ MAX_SEVERE = 12
 #: share a colour and the legend can be read.
 MAX_NETS = len(HIGHLIGHTS)
 
-#: The share of a whole-board picture's longer side left above the board for
-#: its caption. `render._legend` sizes its band from the same longer side
-#: (0.022 per line, plus 0.9 of a line), so a one-line caption needs about
-#: 0.042 of it; the rest is air between the band and the copper.
-CAPTION_HEADROOM = 0.05
-
 
 @dataclass
 class Planned:
@@ -305,12 +299,11 @@ def _board_view(board, pcb, directory, name, *, plot_cache, browser, kicad_cli):
 
     x0, y0, x1, y1 = board.outline.bounds
     width, height = x1 - x0, y1 - y0
-    headroom = CAPTION_HEADROOM * max(width, height)
     top = board.copper_layers[0]
     caption = f"the board: top copper ({top}), {width:.0f} x {height:.0f} mm"
     rendered = render_module.render(
         board, pcb, [], caption, directory, name, layers=[top],
-        region=(x0 - 1, y0 - 1 - headroom, x1 + 1, y1 + 1),
+        region=(x0 - 1, y0 - 1, x1 + 1, y1 + 1),
         plot_cache=plot_cache, browser=browser, kicad_cli=kicad_cli)
     return rendered, caption
 

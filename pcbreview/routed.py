@@ -876,13 +876,19 @@ def analyse_pair(board: Board, positive: int | str, negative: int | str,
 
 def audit_against_targets(board: Board, ground_nets: set[str],
                           pairs: list[tuple[str, str]] | None = None,
-                          refinement: float = 1.5) -> list[RoutedImpedance]:
+                          refinement: float = 1.5,
+                          skip=(), skipped: list | None = None
+                          ) -> list[RoutedImpedance]:
     """Check every routed net on a target's layer against that target.
 
     The fab's targets state a layer, a width and an assumed clearance. Any net
     routed at that width on that layer was meant to hit that impedance, so it
     can be checked without any further intent data — which makes this useful
     before the Net Intent Manifest exists.
+
+    ``skip`` names nets that carry power, which are routed at some width on
+    some layer like everything else and were never asking for an impedance.
+    The ones that would otherwise have been judged go into ``skipped``.
     """
     stackup = board.stackup
     if stackup is None:
@@ -941,6 +947,10 @@ def audit_against_targets(board: Board, ground_nets: set[str],
             if matching < 1.0:
                 continue
             seen.add(net.name)
+            if net.name in skip:
+                if skipped is not None:
+                    skipped.append(net.name)
+                continue
             results.append(_note_mirror(analyse_net(
                 board, net.code, ground_nets,
                 target_ohm=target.impedance_ohm,
