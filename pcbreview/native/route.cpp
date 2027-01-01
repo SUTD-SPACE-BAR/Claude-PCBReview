@@ -39,6 +39,12 @@
 #include <ctime>
 #include <set>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+static int asker() { return int(getppid()); }                 // another one once the program that asked is gone
+#else
+static int asker() { return 0; }
+#endif
 using namespace std;
 
 using Cell = array<int, 3>;                                   // layer, x, y
@@ -255,7 +261,8 @@ template <class T> void read(FILE* f, vector<T>& v, size_t n) { v.resize(n); if 
 
 int main(int argc, char** argv) {
     if (argc < 7) { fprintf(stderr, "usage: route seed via_cost bend parallel keep seconds [tidy_seconds [all]] < in.bin\n"); return 2; }
-    double limit = atof(argv[6]), tidy = argc > 7 ? atof(argv[7]) : limit; const bool all_or_none = argc > 8 && atoi(argv[8]); auto spent = [] { return double(clock()) / CLOCKS_PER_SEC; };       // processor time: a busy computer does not change the answer
+    double limit = atof(argv[6]), tidy = argc > 7 ? atof(argv[7]) : limit; const bool all_or_none = argc > 8 && atoi(argv[8]); static const int asked_by = asker();
+    auto spent = [] { if (asker() != asked_by) exit(2); return double(clock()) / CLOCKS_PER_SEC; };    // processor time: a busy computer does not change the answer. And nobody left to answer: stop
     srand(atoi(argv[1])); VIA_COST = float(atof(argv[2])); BEND = float(atof(argv[3])); PARALLEL = float(atof(argv[4])); KEEP = float(atof(argv[5])); FILE* f = stdin;
     vector<int> head; read(f, head, 4); NX = head[0]; NY = head[1]; NL = head[2]; COUNT = head[3]; PLANE = NX * NY;
     vector<float> radius; read(f, radius, 7); R_HOLES = radius[6]; R_TRACK = radius[0]; R_VIA = radius[1]; R_VIAS = radius[2]; R_RETURN = radius[3]; SPACING = radius[4]; BAND = radius[5];

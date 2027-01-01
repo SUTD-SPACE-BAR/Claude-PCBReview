@@ -63,7 +63,8 @@ import yaml
 from shapely.geometry import LineString, Point, box
 from shapely.ops import unary_union
 
-from pcbreview import drc, native, probe, returns, router, tidy, widen
+from pcbreview import (drc, native, probe, returns, router, solvepool, tidy,
+                       widen)
 from pcbreview.intent import looks_like_ground
 from pcbreview.model import find_kicad_python
 
@@ -764,6 +765,7 @@ _HERE: Job | None = None
 
 def _settle_in(goals: dict) -> None:
     global _HERE
+    solvepool.leave_with_parent()
     _HERE = Job(goals)
 
 

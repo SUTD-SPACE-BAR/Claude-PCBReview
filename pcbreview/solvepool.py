@@ -64,6 +64,28 @@ def default_workers() -> int:
     return max(1, min(MAX_WORKERS, (os.cpu_count() or 1) - 1))
 
 
+def leave_with_parent() -> None:
+    """Called in a worker: end it when the process that started it is gone.
+
+    A pool that is shut down ends its workers. One whose process is killed does
+    not: each worker waits for work on a pipe that the others hold open, for
+    ever. A review stopped by a timeout left nine of them behind, and after an
+    afternoon of stopped runs there were fifty-two.
+    """
+    import multiprocessing
+    import threading
+
+    parent = multiprocessing.parent_process()
+    if parent is None:
+        return
+
+    def watch():
+        parent.join()
+        os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def refuse_outside_main_process() -> None:
     """Stop a worker from starting a pool of its own. The fork-bomb guard.
 
@@ -145,7 +167,8 @@ class SolvePool:
             # Not "a pool with one worker" — that would add pickling and a
             # process hop to buy nothing.
             return
-        self._executor = ProcessPoolExecutor(max_workers=self.workers)
+        self._executor = ProcessPoolExecutor(max_workers=self.workers,
+                                             initializer=leave_with_parent)
         if warm:
             self.warm()
 
