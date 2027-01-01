@@ -121,11 +121,11 @@ wrong" section below is where to look first.
 
 ## What a correct install prints
 
-**`1156 passed, 88 skipped`**, or `1151 passed, 93 skipped` without the optional
+**`1157 passed, 88 skipped`**, or `1152 passed, 93 skipped` without the optional
 `pdfplumber`. If you see *failures*, the section at the bottom of this page
 covers the ones that have actually happened.
 
-Those 1156 need no board of your own. They are closed-form physics — analytic
+Those 1157 need no board of your own. They are closed-form physics — analytic
 limits, IPC-2152, exact crosstalk identities, a Laplace solve checked against
 a rectangle — plus every refusal the tool makes. That is a deliberate choice:
 a fresh install has to be verifiable by someone holding nothing but the zip.
@@ -237,9 +237,10 @@ and uses a headless browser only to rasterise a PNG alongside it. No browser
 means no PNG, which is a normal outcome and not an error. `PCBREVIEW_BROWSER`
 overrides the search.
 
-**A C++17 compiler is optional.** Two tools need one, and say so by name:
-finding a route (`pcbreview.router`; what blocks one needs none) and choosing
-microcontroller pins (`pcbreview.pinassign`). The source is compiled once, into
+**A C++17 compiler is optional.** Three tools need one, and say so by name:
+routing to goals (`pcbreview.autoroute`), finding one route (`pcbreview.router`;
+what blocks one needs none) and choosing microcontroller pins
+(`pcbreview.pinassign`). The source is compiled once, into
 the OS cache. On macOS `xcode-select --install`; `PCBREVIEW_CXX` names another.
 The pin search also needs `pillow` to draw its picture.
 
@@ -271,7 +272,7 @@ the PDF's content hash, beside the solve cache, so a datasheet is read once ever
 
 ## The solve cache
 
-The field solver is 85% of a review, and every cross-section it solves is
+The field solver is most of a first review, and every cross-section it solves is
 cached on disk so a second review of the same board — or a first review of the
 next board on the same stackup — reuses almost all of it. It is on by default
 and needs no setup.

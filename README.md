@@ -13,6 +13,11 @@ shows you the handful of things that matter with the offending trace drawn in
 a picture. You supply the board, the schematic, which fab stackup you ordered,
 and datasheets when it asks for them.
 
+It also answers what comes up before and after a review: which microcontroller
+pins to use, whether a clock will ring, what your last edit broke. **And it
+routes.** You say what matters, it works out different ways to get there, and
+KiCad's own rule check has the last word, on a copy of your board.
+
 ![The top copper of the four-layer demo board, as pcbreview draws it](docs/demo/board-top.png)
 
 **[See it run](#see-it-run-a-review-of-a-real-board)** ·
@@ -67,22 +72,23 @@ length-tuning figure KiCad itself shows you comes from the wrong one. Fixing
 it in *Board Setup → Physical Stackup* takes a minute.
 
 Running the review now. It covers the layout and the schematic and takes
-about a minute.
+about two minutes.
 
 ---
 
-**Claude:** 17 of the 18 layout checks and all 8 schematic checks ran; the
-18th needs to know what your power paths carry. They found **96 major
+**Claude:** 18 of the 19 layout checks and all 12 schematic checks ran; the
+19th needs to know what your power paths carry. They found **92 major
 findings**, but most of them share a few causes. Here they are by cause, most
 important first.
 
-**1. All four current-sense amplifiers measure some of the load's copper.**
-U12, U13, U14 and U17 connect their sense inputs to the shunt somewhere other
-than the shunt's own pads. On U13, the sense line (pink) joins R89's copper
-16.6 mm from the shunt (circled), while the load joins 3 mm from it. So the
-reading includes copper that carries the load current. R89 is 20 mΩ, so every
-milliohm of that copper is a 5% error. To fix it, run each sense pair straight
-from the shunt's pads.
+**1. All five current-sense amplifiers read far too high.** U12, U13, U14, U15
+and U17 connect their sense inputs to the shunt somewhere other than the
+shunt's own pads, so the reading includes copper that carries the load
+current. **U13 is the best of them and reads 71% too high**: a trip set to
+10 A would act at 5.8 A. Below is one of its two sense lines (pink). It joins
+R89's copper 16.6 mm from the shunt (circled), while the load joins 3 mm from
+it. The other line is worse: 12.9 mΩ of loaded copper, beside a shunt of
+20 mΩ. To fix it, run each sense pair straight from the shunt's pads.
 
 ![The current-sense line joins the shunt's copper 16.6 mm from the shunt, while the load joins 3 mm from it](docs/demo/kelvin.png)
 
@@ -132,8 +138,8 @@ bridges, 2 starved thermal reliefs and 1 courtyard overlap.
   board get.
 - **What the assembler will build.** There is no BOM in the folder.
 - **Crystals and decoupling loops.** The placement check found none it could
-  measure on this board, so those parts of it did not run. Its other 29
-  findings did.
+  measure on this board, so those parts of it did not run. The rest of it
+  did, with 21 findings.
 
 **Questions only you can answer.** Each one changes the severity of findings
 above:
@@ -151,6 +157,8 @@ above:
   junction temperatures.
 - Add the BOM, and I'll check it against the schematic.
 - Show you everything about U13's sense lines, with pictures.
+- Look for routing that keeps signals out of the two ground layers, on a copy
+  of the board.
 - Save this report and the pictures in a `review/` folder beside the board.
 
 ---
@@ -200,6 +208,7 @@ You need:
 | **KiCad 7 or newer** | installed normally. The skill finds KiCad's bundled Python and `kicad-cli` by itself |
 | **Python 3.10 or newer** | with `pip`. Validated on 3.13 |
 | a Chromium-family browser | optional. Chrome, Edge or Brave turns the pictures into PNG; without one you get SVG |
+| a C++ compiler | optional. Only routing and choosing microcontroller pins need one. On macOS, `xcode-select --install` |
 
 ### Get it from GitHub
 
@@ -262,8 +271,8 @@ python -m pip install -r "$HOME\.claude\skills\pcbreview\requirements.txt"
 cd "$HOME\.claude\skills\pcbreview"; python -m pytest tests/ -q
 ```
 
-A correct install prints **`1156 passed, 88 skipped`**, or `1151 passed, 93
-skipped` if you have not installed the optional `pdfplumber`. Those 1156 need
+A correct install prints **`1157 passed, 88 skipped`**, or `1152 passed, 93
+skipped` if you have not installed the optional `pdfplumber`. Those 1157 need
 no board of yours: they are closed-form physics (analytic limits, IPC-2152,
 exact crosstalk identities, a Laplace solve against a rectangle) plus the
 tool's own refusals. The skips are opt-in tests that run against a board *you*
@@ -296,6 +305,8 @@ Ask Claude in your own words, and say where the board is:
 > I moved the clock and added a debug header. Did I break anything?
 >
 > Is there room to route `/DATA` to J4, and if not, what is in the way?
+>
+> Route the display bus again, tidier, and keep it off the ground layers.
 
 Claude asks which fab stackup you ordered, runs the review, and comes back
 with the findings grouped by cause, pictures of the copper they name, what it
@@ -321,15 +332,34 @@ this one:
 - Whether a clock will ring, and whether it needs its series resistor
 - How wrong a current-sense chip reads because of its layout, in per cent
 - How hot at each load, and for how long it can take the highest
-- **Route a bus or a whole board to goals you set**: it tries by itself, shows you
-  different solutions that meet all of them, each laid on a *copy* and passed by KiCad's
-  DRC, or says what is in the way
+- **Route a bus, or the whole board**, to goals you set
 - Whether one more net can get through, and what blocks it if not
 - Whether two stacked boards collide, and whether two copies on a panel are
   really identical
 - Capacitor voltages, and fewer different parts to pay loading fees for
 - Which microcontroller pins to use, before you route
 - Turn down a check that doesn't apply to your design
+
+### When you ask it to route
+
+Say which nets, and what matters: "the SPI lines need ground beside them and
+at most two vias each; the rest should just look tidy". Claude writes that
+down as goals. The solver then tries by itself, and every try that falls short
+shapes the next one. You get one of two answers:
+
+- **Different solutions that all meet your goals**, drawn side by side with
+  the board as it is now. Which one looks right is yours to say.
+- **Or what stopped it**: the limit it missed, how close the best try came,
+  and what your board manages today. Sometimes that is a limit worth relaxing,
+  and sometimes one part in the way.
+
+Every try is kept, the near misses included. So when you change your mind
+about a limit, the tries that are already there are judged first, and the
+answer may be back in seconds.
+
+One bus takes a few minutes. A crowded whole board takes a quarter of an hour
+or more, and may need a second go. When you like one, ask for it: you get
+a copy of the KiCad project with that routing on it.
 
 ### What you hand over
 
@@ -365,17 +395,17 @@ temperature and current maps for any power path you have declared. They are
 kept in your system's cache folder, not beside your board; ask Claude to keep
 them in a `review/` folder if you want them.
 
-A full review is usually under a minute on a four-layer board, and a few
-minutes on a large dense one; the field solver is 85% of that. It is not hung.
-Declaring power paths adds a minute or more, because each one is a current
-and heat solve over the whole board: the demo board went from 65 s to 138 s
-with one path.
+A first review takes a minute or two on a four-layer board, pictures included,
+and a few minutes on a large dense one; most of that is the field solver. It is
+not hung. Declaring power paths adds about a minute or more, because each one
+is a current and heat solve over the whole board.
 
-**A second review is 3–5x faster.** Every cross-section the solver computes is
-cached on disk and reused — across runs, and across boards built on the same
-stackup, so the second board of a project starts warm. The cache holds hashes
-and capacitance matrices and no geometry at all, which is why sharing it is
-safe.
+**A second review is quicker.** The demo board took 116 s the first time and
+78 s the second, or 130 s with its power path declared. Every cross-section
+the solver computes is cached on disk and reused — across runs, and across boards built on
+the same stackup, so the second board of a project starts warm. The cache holds
+hashes and capacitance matrices and no geometry at all, which is why sharing it
+is safe.
 
 ---
 
@@ -399,18 +429,29 @@ What it does instead is **compute the physics**:
   plane's true two-terminal resistance;
 - **junction temperatures** from datasheet numbers you supply, plus how far
   your board is from the JEDEC card those numbers assume;
+- **whether a line rings**, by sending the driver's edge down the net as it is
+  routed, branches and vias included;
+- **how wrong a current-sense chip reads**, from the resistance of the copper
+  between where it taps and the shunt itself;
 - **voltage drop, via current and board temperature** for the power paths you
   declare, from a DC current-flow solve through every layer and via at once
   and a heat model of the whole board, calibrated to IPC-2152's measured
   trace temperatures. Temperatures come back as a range over three kinds of
   surroundings, never as a single number.
 
+**Routing** is computed too. All the nets look for their cheapest path at once,
+and where two want the same spot it gets dearer for both until one goes round:
+the method FPGA routers use. A track may not cut the ground under a fast signal
+at any price. Lying beside another track is cheaper, and that is what holds a
+bus together.
+
 Every conclusion is computed in code — and so is **what gets reported**. Which
 findings must appear in a review is a set of rules in `pcbreview/report/`, not
 a judgement call, because two sessions given identical inputs once reported
 different things. Claude's job is to ask you the questions the run raised,
 write down the answers only you have, explain, and draw. It never eyeballs a
-coordinate, and it never decides what to leave out.
+coordinate, it never steers a route by hand, and it never decides what to leave
+out.
 
 ---
 
@@ -453,17 +494,17 @@ the datum it wants. You tell Claude in a sentence, Claude records it, and that
 record is the only thing that quietens anything.
 
 **It never writes to your design.** Reading a board does not modify it, and a
-test asserts the file's timestamp is unchanged. Asked for a route, it prints and
-draws one and leaves drawing it in KiCad to you. The only files it adds are
-small ones beside the board that record what you told it: the stackup you
-chose, your answers about nets, the currents your power paths carry, and the
-datasheet figures it read. Findings
+test asserts the file's timestamp is unchanged. Routes are laid on a copy of
+the project in a folder of its own, and the code that lays them refuses to open
+the original. The only files it adds beside the board are small ones that
+record what you told it: the stackup you chose, your answers about nets, the
+currents your power paths carry, and the datasheet figures it read. Findings
 are shown and then gone. If you want them kept, it offers to make a `review/`
 folder beside your board — every run's data, yours to read, commit or delete.
 
 ### How it is checked
 
-- **1,156 tests that need no board of yours**: closed-form physics, IPC-2152,
+- **1,157 tests that need no board of yours**: closed-form physics, IPC-2152,
   exact crosstalk identities, a Laplace solve against a rectangle, current
   flow and heat spreading against their exact answers, a ringing line against
   the bounce diagram, invented boards whose answers can be worked out by hand,
@@ -475,6 +516,11 @@ folder beside your board — every run's data, yours to read, commit or delete.
   IPC-2152's chart too. An earlier version read a third too cool, against the
   older IPC-2221; the test that now pins it is in
   [tests/test_boardheat.py](tests/test_boardheat.py).
+- **Every route is judged twice by code that did not find it**: against the true
+  shapes of the copper, and then by KiCad's own DRC on the copy. Neither is a
+  formality. An early version reported no crossings with nine of them, and it
+  was KiCad that noticed vias drilled through tracks on a layer the router had
+  not been told about.
 - **[tests/mutation_check.py](tests/mutation_check.py)** breaks the contracts on
   purpose and checks that the tests notice.
 - **[tests/validate_all_boards.py](tests/validate_all_boards.py)** re-measures
@@ -489,12 +535,18 @@ folder beside your board — every run's data, yours to read, commit or delete.
 
 ### Honesty about coverage
 
-Two checks ship having **never fired on real hardware**: the crystal-loop
-placement check (it has still never measured a real oscillator loop — the one board with a crystal used an integrated-load-capacitor resonator, which has its own path now) and the open-drain
-pull-up check (across seven designs, exactly one pin was typed open-drain, and
-it had its pull-up). Both have synthetic tests. Neither has seen the case it
-was written for. Shipping a check that has never seen hardware is defensible;
-shipping one silently is not.
+Two checks ship having **never caught a fault on real hardware**. The
+open-drain pull-up check has not met its case: across seven designs exactly one
+pin was typed open-drain, and it had its pull-up. The crystal-loop placement
+check has measured one real oscillator loop, and that one was within limits.
+Both have synthetic tests. Shipping a check that has never seen its fault is
+defensible; shipping one silently is not.
+
+**No board it routed has been built.** Its routes pass KiCad's DRC and the
+checks here, and that is all anybody can say about them yet. It does not move
+parts, so a part in the way stays in the way. Copper you wanted wide gets the
+width there is room for, and it tells you where that is less than you asked.
+And on crowded boards the designer's own routing has often been the tidier one.
 
 More generally: **a zero is not a pass unless the check had something to look
 at.** Every check reports what it had to look at, and Claude tells you which

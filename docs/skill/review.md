@@ -128,19 +128,21 @@ on a board that has one. Redirect to a file and read it from the top;
 
 ### What it costs
 
-**Usually under a minute; the field solver is 85% of it.** Measured: 39 s for
+**Usually a minute or two; the field solver is most of it.** Measured: 39 s for
 an 87 × 82 mm 4-layer board with 1033 tracks; well under a minute for a
 185 × 59 mm 4-layer with 1045 tracks. One pathological case exists — a
 37 × 23 mm *two-layer* board with 325 tracks took 125 s, because a 2-layer
 board has no plane between its two signal layers and every net couples to every
 other. **Do not background the first run.** The pictures add about half a
 minute: 27 of them took 30 s on a 140 x 45 mm four-layer board, most of it one
-browser screenshot each.
+browser screenshot each. That board takes 116 s the first time with everything,
+78 s the second, and 46 s the second time without pictures.
 
 **A second run is much cheaper — but only the solving is.** Every cross-section
 the solver computes is cached on disk, keyed by a hash of the geometry, the
 solver's own source and the numeric library versions, so a re-run of an
-unchanged board reuses almost every solve: 3–5x faster, measured. The cache is
+unchanged board reuses almost every solve. Measured 3–5x faster where solving is
+all there is, and 1.5x on a dense board with its pictures. The cache is
 shared between boards on the same stackup, so the second board of a project
 starts warm. It holds `sha256 -> capacitance matrices` and no geometry at all,
 which is why sharing it is safe.
@@ -386,14 +388,14 @@ perfectly reproducible — roughly one run in five, some pours polygonise
 differently in the last few decimals. If a value moved and nothing you did
 should have moved it, run it again.
 
-**`check_crystal_loop` has still never measured a real discrete-load
-oscillator loop.** One board has had a crystal: a 3-pin ceramic resonator with
-*integrated* load capacitors, which has its own measurement path (terminal
-lengths, their mismatch, and the centre ground pad's distance to a plane via)
-and its own thresholds — and those thresholds are judgement, stated as such on
-the finding. The discrete two-capacitor loop-area path is still synthetic-only.
+**`check_crystal_loop` has never caught a bad oscillator loop.** It has measured
+one real crystal with its two load capacitors, and that loop was within limits.
+A 3-pin ceramic resonator with *integrated* load capacitors has its own
+measurement path (terminal lengths, their mismatch, and the centre ground pad's
+distance to a plane via) and its own thresholds — and those thresholds are
+judgement, stated as such on the finding.
 
-**`check_missing_pullups` has never fired either** — one open-drain pin across
+**`check_missing_pullups` has never fired at all** — one open-drain pin across
 seven designs, and it had its pull-up.
 
 If either fires, say plainly that it is the first time this check has seen this

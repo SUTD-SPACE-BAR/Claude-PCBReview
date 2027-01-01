@@ -26,10 +26,11 @@ fail — nothing here is a substitute for a chamber. And it does not decide what
 a net is *for*: severity within a class is a ranking, not a verdict, and every
 finding whose severity would move under intent says which datum it needs.
 
-Two checks ship without ever having fired on real hardware —
-`placement.check_crystal_loop` and `schematic_audit.check_missing_pullups`.
-Both have synthetic coverage; neither has seen the case it exists for. README
-says the same thing, and it is stated rather than hidden.
+Two checks ship without ever having caught a fault on real hardware —
+`placement.check_crystal_loop`, which has measured one real oscillator loop and
+found it within limits, and `schematic_audit.check_missing_pullups`, which has
+not met its case. Both have synthetic coverage. README says the same thing, and
+it is stated rather than hidden.
 
 ## Architecture
 
