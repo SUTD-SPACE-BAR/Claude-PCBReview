@@ -21,6 +21,7 @@ KiCad's own rule check has the last word, on a copy of your board.
 ![The top copper of the four-layer demo board, as pcbreview draws it](docs/demo/board-top.png)
 
 **[See it run](#see-it-run-a-review-of-a-real-board)** ·
+**[More you can ask](#more-you-can-ask)** ·
 **[Install](#download-and-install)** ·
 **[Use](#how-to-use-it)** ·
 **[How it works](#how-it-works)** ·
@@ -180,9 +181,8 @@ of J21 and J22. I re-ran the review with it. At that current:
 - **The drop from U5 to the connectors is 304 mV**, and the copper turns
   560 mW into heat.
 
-Moving that inner-layer stretch to an outer layer, or widening it, would cut
-the heating; a second via beside each of those four would bring them under
-their rating.
+Moving that inner-layer stretch to an outer layer would cut the heating; a
+second via beside each of those four would bring them under their rating.
 
 ![Board temperature with 2 A on /VIN in a sealed enclosure: the hottest stretch, 47 °C, is on the first inner layer](docs/demo/power-temperature.png)
 
@@ -195,6 +195,125 @@ other 35 power nets have no current declared yet, so this covers /VIN only.
 
 Claude saves your answers in small files beside the board, so the next review
 starts from what you said.
+
+---
+
+## More you can ask
+
+A review is where most boards start, and not where the questions end. These
+are five examples, about the same board. As above, the replies are shortened,
+and every number and picture comes from the run.
+
+### Can you route it without cutting up the ground?
+
+> **You:** You said the traces on the inner layers break up the ground planes.
+> Can you route the board without them? Leave every part where it is.
+
+**Claude:** Almost. I asked for no traces at all in the first inner layer, at
+most 500 mm in the second, no more vias than today, and ground beside the radio
+and memory lines. In 18 minutes it made 24 tries, and 13 of them routed all
+144 nets. This is the best one that meets every goal, and KiCad finds no new
+clearance error, short or open connection in it:
+
+| | today | routed |
+|---|---|---|
+| traces in the first inner layer | 671 mm | none |
+| traces in the second inner layer | 496 mm | 460 mm |
+| fast lines with no ground beside them | 92 mm | 12 mm |
+| vias | 286 | 211 |
+| those 144 nets, end to end | 5142 mm | 4247 mm |
+| connections still open | 2 | 0 |
+
+![The traces in the two ground layers, today and as routed: the first inner layer is empty, and the second carries a little less](docs/demo/routed.png)
+
+Two things to look at before you use it. Three ground pads are joined by fewer
+thermal spokes than your rules ask for. And I asked for 1.5 mm on the
+high-current copper, but between these parts there is room for 0.3 to 0.8 mm on
+average. It is on a copy of your project; your board has not changed.
+
+> **You:** Can the second layer have less still?
+
+**Claude:** Yes: 406 mm instead of 460, for 19 more vias. One of the 24 tries
+had that already, so nothing had to be routed again.
+
+### Did my edit break anything?
+
+> **You:** I took your advice and moved /VIN's inner stretch to the outer
+> layers, 0.8 mm wide. Did I break anything?
+
+**Claude:** Nothing that KiCad calls an error: no new clearance problem, short
+or open connection. None of my own findings got worse either. And it does what
+you wanted, at the same 2 A:
+
+| | before | after |
+|---|---|---|
+| the copper's own rise, in still air | +18.0 °C | +12.1 °C |
+| the drop to the connectors | 304 mV | 213 mV |
+| ground in the first inner layer | 4290 mm² | 4309 mm² |
+
+The ground plane has closed where the stretch was, and the radio's reset line
+no longer crosses from ground to /VIN copper.
+
+![The first inner layer before and after the edit: the stretch of /VIN is gone, and the ground has filled in where it was](docs/demo/edit.png)
+
+Two things are left to do:
+
+- **One more via is overloaded than before, and no rule check will tell you.**
+  One of the four is out of the path now, but the two new ones carry the full
+  2 A each, above their 1.71 A. That makes five. Each needs a second via beside
+  it.
+- **A via was left behind** at (167.2, 114.6). It leads nowhere now, so you can
+  delete it. That is KiCad's only new warning; the 395 messages it had before
+  your edit, I left out.
+
+The copper is also still a little over the +10 °C allowed by default.
+
+### Will this clock ring?
+
+> **You:** The radio's SPI clock runs at 10 MHz. Will it ring? The driver's
+> edge is 1.5 ns, and the radio's input is 5 pF.
+
+**Claude:** Yes, and by enough to matter. I simulated the line as it is routed,
+89 mm at 63 Ω:
+
+| at the radio's input, on a 3.3 V line | highest | lowest |
+|---|---|---|
+| as it is | 4.07 V | −0.77 V |
+| as it is, with a faster chip (0.6 ns) | 4.71 V | −1.41 V |
+| 33 Ω at the driver, with the faster chip | 3.38 V | −0.08 V |
+
+I ran the faster one too because a datasheet gives the slowest edge you may
+get, and the fast chip is the one that fails in the field. The clock is never
+read twice. But it goes well past both supply rails, so check what the radio's
+input survives. The board has no resistor in this line. A 33 Ω one at the
+driver settles it. I assumed the driver itself has 25 Ω; its datasheet will say.
+
+### Does my supply current disturb the compass?
+
+> **You:** U4 has a compass in it. How much does that 2 A disturb it? It comes
+> back through the ground, from J1 to U5.
+
+**Claude:** About as much as the Earth does. At U4 the two together make
+45 µT, and the Earth's own field is 25 to 65 µT. /VIN itself is not the
+problem, at 3.9 µT. The return current is, at 47 µT, most of it in the first
+inner layer. It moves with the load, so a calibration at one load is wrong at
+the next. I took the sensor to sit 0.5 mm above the board.
+
+### Can I use fewer different parts?
+
+> **You:** I'm having five of these built, and the assembler charges for every
+> different part. Can some of them be the same?
+
+**Claude:** Yes. Picking the resistors and capacitors for five boards together
+costs 19.61; the cheapest part for each place by itself costs 48.92. The
+difference is nearly all loading fees, which I took as 3.00 a part. One part
+can often do for several places: all 14 of the 100 nF capacitors in 0603 can be
+the same 50 V one. And where a part without a fee is good enough, it wins over
+a cheaper one that has one.
+
+Six capacitors are left out, because I could not read a value and a size for
+them. The prices come from your local copy of the parts catalogue, dated 13
+September, so check them before you order.
 
 ---
 
@@ -355,7 +474,8 @@ shapes the next one. You get one of two answers:
 
 Every try is kept, the near misses included. So when you change your mind
 about a limit, the tries that are already there are judged first, and the
-answer may be back in seconds.
+answer may be back within a minute, as it was in
+[the example above](#can-you-route-it-without-cutting-up-the-ground).
 
 One bus takes a few minutes. A crowded whole board takes a quarter of an hour
 or more, and may need a second go. When you like one, ask for it: you get
